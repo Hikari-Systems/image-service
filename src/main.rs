@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use std::sync::Arc;
 use tracing::info;
 
-use config::AppConfig;
+use config::{AppConfig, MetadataStorage};
 use models::image::ImageBackend;
 use models::image_db::DbBackend;
 use models::image_file::FileBackend;
@@ -81,15 +81,26 @@ async fn run() -> Result<()> {
 
     info!("image-service starting on port {}", cfg.server.port);
 
-    let backend: Arc<dyn ImageBackend> = match cfg.image_metadata.storage.trim() {
-        "db" => {
+    if cfg.server.api_key.trim().is_empty() {
+        tracing::warn!("server.apiKey is empty: /api is unauthenticated");
+    }
+
+    // Refuses to start on `storage: "file"` unless `allowLocalDisk` opts in.
+    let storage = cfg.image_metadata.resolve_storage()?;
+    let backend: Arc<dyn ImageBackend> = match storage {
+        MetadataStorage::Db => {
             info!("Using PostgreSQL backend, running migrations…");
             let pool = hs_utils::db::build_pool(&cfg.db).await?;
             run_migrations(&pool).await?;
             Arc::new(DbBackend::new(pool))
         }
-        _ => {
-            info!("Using file backend at {}", cfg.image_metadata.parent_path);
+        MetadataStorage::DevLocalDisk => {
+            tracing::warn!(
+                "DEV ONLY: image metadata is stored as JSON files on local disk at {} \
+                 (imageMetadata.storage=\"file\", allowLocalDisk=true). It is lost when \
+                 the container goes and is not shared between replicas. Never deploy this.",
+                cfg.image_metadata.parent_path
+            );
             Arc::new(FileBackend::new(cfg.image_metadata.parent_path.clone()))
         }
     };
@@ -136,7 +147,7 @@ async fn run() -> Result<()> {
     // exclusively, and on the file backend every replica would transcode every
     // image — worse than not sweeping at all.
     if cfg.resize.transcode_sweep.is_enabled() {
-        if cfg.image_metadata.storage.trim() == "db" {
+        if storage == MetadataStorage::Db {
             services::sweeper::spawn(app_state.clone().into_inner());
         } else {
             tracing::warn!(
@@ -149,6 +160,7 @@ async fn run() -> Result<()> {
     }
 
     let port = cfg.server.port;
+    let api_key = cfg.server.api_key.clone();
 
     let result = hs_utils::server::run(port, move || {
         App::new()
@@ -159,13 +171,7 @@ async fn run() -> Result<()> {
             // out of the request log.
             .wrap(middleware::Logger::default().exclude("/healthcheck"))
             .app_data(app_state.clone())
-            .route(
-                "/healthcheck",
-                web::get().to(|| async { HttpResponse::Ok().body("OK") }),
-            )
-            .configure(routes::configure)
-            .route("/test", web::get().to(test_page))
-            .route("/test/", web::get().to(test_page))
+            .configure(|c| configure_app(c, api_key.clone()))
     })
     .await;
 
@@ -200,6 +206,30 @@ async fn flush_otel(otel: hs_utils::otel::OtelGuard) {
     }
 }
 
+/// Every route, and which of them need `X-Api-Key`.
+///
+/// Open: `/healthcheck` (the Docker/LB probe sends no key), the `/test` upload page,
+/// and the browser-facing `GET /api/image/r/{id}/{size}` redirect (`<img src>` cannot
+/// send a header). Everything else under `/api` is behind
+/// [`hs_utils::middleware::ApiKey`]; an empty key lets all of it through (warned at
+/// startup), so the code can ship before the fleet secret holds a key.
+fn configure_app(cfg: &mut web::ServiceConfig, api_key: String) {
+    cfg.route(
+        "/healthcheck",
+        web::get().to(|| async { HttpResponse::Ok().body("OK") }),
+    )
+    // Before the scope, so the redirect matches here rather than inside it.
+    .configure(routes::configure_public)
+    // A non-empty scope, so it doesn't swallow 404s the way web::scope("") would.
+    .service(
+        web::scope("/api")
+            .wrap(hs_utils::middleware::ApiKey(api_key))
+            .configure(routes::configure),
+    )
+    .route("/test", web::get().to(test_page))
+    .route("/test/", web::get().to(test_page));
+}
+
 async fn test_page() -> HttpResponse {
     static HTML: &str = include_str!("../static/index.html");
     HttpResponse::Ok()
@@ -214,4 +244,73 @@ async fn run_migrations(pool: &sqlx::PgPool) -> Result<()> {
         .context("Failed to run database migrations")?;
     info!("Database migrations completed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use actix_web::{http::StatusCode, test};
+
+    /// Real routes over a throwaway dev-disk backend (empty, so lookups 404) and
+    /// unsigned CloudFront. Nothing here reaches S3 or Postgres.
+    fn state(dir: &std::path::Path) -> web::Data<AppState> {
+        let cfg = AppConfig::default();
+        web::Data::new(AppState {
+            s3: S3Service::new(&cfg.s3),
+            cf: CloudfrontService::new(&cfg.cloudfront).unwrap(),
+            magick: ImageMagickService::new(&cfg),
+            downloader: DownloaderService::new(),
+            backend: Arc::new(FileBackend::new(dir.display().to_string())),
+            config: cfg,
+        })
+    }
+
+    async fn status(api_key: &str, path: &str, sent_key: Option<&str>) -> StatusCode {
+        let dir = tempfile::tempdir().unwrap();
+        let key = api_key.to_string();
+        let app = test::init_service(
+            App::new()
+                .app_data(state(dir.path()))
+                .configure(move |c| configure_app(c, key.clone())),
+        )
+        .await;
+        let mut req = test::TestRequest::get().uri(path);
+        if let Some(k) = sent_key {
+            req = req.insert_header(("X-Api-Key", k));
+        }
+        test::call_service(&app, req.to_request()).await.status()
+    }
+
+    const LIST: &str = "/api/category/list";
+    const IMAGE: &str = "/api/image/00000000-0000-4000-8000-000000000000";
+
+    #[actix_web::test]
+    async fn a_configured_key_is_required_on_api_routes() {
+        assert_eq!(status("k3y", LIST, None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            status("k3y", LIST, Some("wrong")).await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(status("k3y", IMAGE, None).await, StatusCode::UNAUTHORIZED);
+        assert_eq!(status("k3y", LIST, Some("k3y")).await, StatusCode::OK);
+        assert_eq!(
+            status("k3y", IMAGE, Some("k3y")).await,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    #[actix_web::test]
+    async fn an_empty_key_leaves_api_open() {
+        assert_eq!(status("", LIST, None).await, StatusCode::OK);
+        assert_eq!(status("", IMAGE, None).await, StatusCode::NOT_FOUND);
+    }
+
+    #[actix_web::test]
+    async fn health_test_page_and_browser_redirect_stay_open() {
+        assert_eq!(status("k3y", "/healthcheck", None).await, StatusCode::OK);
+        assert_eq!(status("k3y", "/test", None).await, StatusCode::OK);
+        // Reaches the handler (404: no such image) rather than the key check.
+        let redirect = "/api/image/r/00000000-0000-4000-8000-000000000000/small";
+        assert_eq!(status("k3y", redirect, None).await, StatusCode::NOT_FOUND);
+    }
 }

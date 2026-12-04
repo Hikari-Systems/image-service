@@ -12,8 +12,11 @@
 export log__level=debug
 export server__port=3000
 
-# Metadata on disk rather than Postgres — no second container needed.
+# Metadata on disk rather than Postgres — no second container needed. Dev only:
+# the service refuses storage=file unless allowLocalDisk opts in, so a deployed
+# config can never select it by accident.
 export imageMetadata__storage=file
+export imageMetadata__allowLocalDisk=true
 export imageMetadata__parentPath="${PWD}/.local/metadata"
 mkdir -p "${imageMetadata__parentPath}"
 

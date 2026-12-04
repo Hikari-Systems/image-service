@@ -12,16 +12,20 @@ use crate::helpers::transcode::{
 use crate::models::image::ScaledImage;
 use crate::state::AppState;
 
+/// The browser-facing route, registered at its full path outside the keyed `/api`
+/// scope: `GET /api/image/r/{id}/{size}` is a 302 meant for `<img src>`, and a
+/// browser cannot attach `X-Api-Key`. It must be registered before that scope.
+pub fn configure_public(cfg: &mut web::ServiceConfig) {
+    cfg.route("/api/image/r/{id}/{size}", web::get().to(get_redirect));
+}
+
+/// The keyed routes, relative to the `/api` scope `main.rs` mounts them under.
 pub fn configure(cfg: &mut web::ServiceConfig) {
     // Transcode must come before /{id} to avoid being swallowed by the wildcard segment.
-    cfg.route(
-        "/api/image/{id}/transcode",
-        web::post().to(transcode_handler),
-    )
-    .route("/api/image/r/{id}/{size}", web::get().to(get_redirect))
-    .route("/api/image/s/{id}/{size}", web::get().to(get_signed_url))
-    .route("/api/image/{id}", web::get().to(get_image))
-    .route("/api/image/{category}", web::post().to(upload_image));
+    cfg.route("/image/{id}/transcode", web::post().to(transcode_handler))
+        .route("/image/s/{id}/{size}", web::get().to(get_signed_url))
+        .route("/image/{id}", web::get().to(get_image))
+        .route("/image/{category}", web::post().to(upload_image));
 }
 
 /// GET /api/image/:id — return image descriptor JSON with a pre-signed original URL.

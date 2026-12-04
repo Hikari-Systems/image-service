@@ -120,11 +120,13 @@ const SCRATCH: &[&str] = &[
     "src/services/svg_sanitiser.rs",
 ];
 
-/// HIK-757 follow-up: the legacy `imageMetadata.storage: "file"` backend keeps
-/// image metadata as JSON files under `imageMetadata.parentPath` (a mounted
-/// volume). It is stateful local storage (factor VI), kept because the config
-/// option is part of the drop-in contract; production runs `storage: "db"`.
-const FILE_BACKEND: &str = "src/models/image_file.rs";
+/// HIK-770: the DEV-ONLY local-disk metadata backend (`imageMetadata.storage:
+/// "file"`, JSON files under `imageMetadata.parentPath`). Stateful local storage
+/// (factor VI), so it is confined to this one module, wired only by `main.rs`
+/// (`dev_local_disk_backend_wired_only_by_root`), and refused at startup unless
+/// `imageMetadata.allowLocalDisk` is true (`ImageMetadataConfig::resolve_storage`).
+/// Deployed configs run `storage: "db"`, the default.
+const DEV_LOCAL_DISK: &str = "src/models/image_file.rs";
 
 // ─── A. Layering (universal) ──────────────────────────────────────────────────
 mod layering {
@@ -140,6 +142,20 @@ mod layering {
             .should_not()
             .depend_on_files()
             .in_path("src/**");
+        assert_passes!(rule);
+    }
+
+    /// HIK-770: the dev-only local-disk backend is reachable only from the
+    /// composition root, which selects it solely when
+    /// `ImageMetadataConfig::resolve_storage` returns `DevLocalDisk` (that is,
+    /// `allowLocalDisk` is set). No route, helper or service may build one.
+    #[test]
+    fn dev_local_disk_backend_wired_only_by_root() {
+        let rule = project_files()
+            .in_path(pattern("src/**").except_all([ROOT, "src/models/mod.rs", DEV_LOCAL_DISK]))
+            .should_not()
+            .depend_on_files()
+            .in_path(DEV_LOCAL_DISK);
         assert_passes!(rule);
     }
 
@@ -295,12 +311,12 @@ mod twelve_factor {
 
     /// VI Stateless processes: nothing writes to the local filesystem except
     /// the MEDIA scratch files (`SCRATCH`: per-request temp files, removed
-    /// after use) and the legacy file metadata backend (`FILE_BACKEND`,
-    /// HIK-757 follow-up). Everywhere else even `tempfile` is off limits.
+    /// after use) and the dev-only local-disk metadata backend (`DEV_LOCAL_DISK`,
+    /// gated by `allowLocalDisk`). Everywhere else even `tempfile` is off limits.
     #[test]
     fn no_filesystem_writes() {
         let mut allowed: Vec<&str> = SCRATCH.to_vec();
-        allowed.push(FILE_BACKEND);
+        allowed.push(DEV_LOCAL_DISK);
         let rule = project_files()
             .in_path(pattern("src/**").except_all(allowed))
             .should()
@@ -336,7 +352,7 @@ mod twelve_factor {
         allowed.extend([
             CONFIG,
             STORAGE,
-            FILE_BACKEND,
+            DEV_LOCAL_DISK,
             "src/services/cloudfront.rs",
             SWEEPER,
         ]);
@@ -697,11 +713,11 @@ mod observability {
     const HTTP_OUT: &[&str] = &[FETCH];
 
     /// The DB layer's entity-operation implementations: the Postgres backend
-    /// (`db.system.name = "postgresql"`) and the legacy file backend
+    /// (`db.system.name = "postgresql"`) and the dev-only local-disk backend
     /// (`"filesystem"`). models/image.rs is the trait (no-op defaults).
     const DB_LAYER: &[(&str, &str)] = &[
         ("src/models/image_db.rs", "postgresql"),
-        (FILE_BACKEND, "filesystem"),
+        (DEV_LOCAL_DISK, "filesystem"),
     ];
 
     /// MEDIA: the core processing entry points, each an `image.*` span: the

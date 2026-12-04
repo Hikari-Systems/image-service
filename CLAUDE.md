@@ -6,7 +6,7 @@ Guidance for AI assistants working on this codebase.
 
 ## What this service does
 
-Accepts image uploads, stores originals in S3, transcodes them to multiple size variants via ImageMagick, and serves signed CloudFront URLs for delivery. Metadata is stored either in PostgreSQL (JSONB) or on the filesystem (JSON files). This is a Rust/actix-web rewrite of the original TypeScript/Express service and must remain a drop-in replacement.
+Accepts image uploads, stores originals in S3, transcodes them to multiple size variants via ImageMagick, and serves signed CloudFront URLs for delivery. Metadata is stored in PostgreSQL (JSONB); a dev-only JSON-file backend exists for local runs (refused unless `imageMetadata.allowLocalDisk` is true). `/api` is guarded by `X-Api-Key` (`server.apiKey`; empty = open with a warning) except the browser-facing `GET /api/image/r/{id}/{size}` redirect. This is a Rust/actix-web rewrite of the original TypeScript/Express service and must remain a drop-in replacement.
 
 ---
 
@@ -24,7 +24,7 @@ src/
   models/
     image.rs               — ImageRecord, ImageDescriptor, ScaledImage, ImageBackend trait
     image_db.rs            — PostgreSQL backend (sqlx runtime queries, JSONB)
-    image_file.rs          — filesystem backend (JSON files)
+    image_file.rs          — DEV-ONLY local-disk backend (JSON files), gated by allowLocalDisk
   services/
     s3.rs                  — S3Service: wraps aws-sdk-s3, reads file to bytes before upload
     cloudfront.rs          — CloudfrontService: RSA-SHA1 PKCS1v15 signed URL generation
@@ -128,13 +128,21 @@ Dockerfile runs it, so a violation fails the image build. It enforces:
   outside `main.rs`. No file-logging crates. Filesystem: writes only in the
   MEDIA scratch files (per-request temp files: `routes/image.rs`,
   `helpers/transcode.rs`, `services/{downloader,imagemagick,svg_sanitiser}.rs`)
-  and the legacy file metadata backend; reads additionally in `config.rs`,
+  and the dev-only local-disk metadata backend; reads additionally in `config.rs`,
   `services/s3.rs` (uploads a scratch file), `services/cloudfront.rs`
   (`privateKeyFile`) and `services/sweeper.rs` (`/proc/loadavg`).
-- **Exception (HIK-757 follow-up):** `models/image_file.rs`, the
-  `imageMetadata.storage: "file"` backend, keeps metadata as JSON files on a
-  volume (stateful, factor VI). Kept because the option is part of the drop-in
-  contract; production runs `storage: "db"`.
+- **Dev-only local disk (HIK-770):** `models/image_file.rs`, the
+  `imageMetadata.storage: "file"` backend, is the one module allowed to keep
+  metadata on local disk. `ImageMetadataConfig::resolve_storage` refuses it at
+  startup unless `imageMetadata.allowLocalDisk` is true (unknown values are
+  refused too, never a fallback to disk), the default storage is `"db"`, and
+  `dev_local_disk_backend_wired_only_by_root` keeps its construction in
+  `main.rs`.
+- **API key (HIK-760):** `main.rs::configure_app` mounts `routes::configure`
+  under `web::scope("/api").wrap(hs_utils::middleware::ApiKey(..))`; route paths
+  inside it are relative (`/image/{id}`). `routes::configure_public` holds the
+  routes registered at full path before that scope, outside the key check: only
+  `GET /api/image/r/{id}/{size}` (a 302 for `<img src>`).
 - **Observability contract:** `hs_utils::otel::init` at startup; every request
   is a server span (`.wrap(hs_utils::otel::actix_trace())`); outbound fetches
   use `.send_traced_opaque()`; every S3 SDK `.send()` is

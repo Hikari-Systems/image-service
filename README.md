@@ -18,6 +18,13 @@ A Rust/actix-web microservice for image upload, transcoding, and delivery via AW
 
 ## API Endpoints
 
+**Authentication.** When `server.apiKey` is set, every `/api` route requires a
+matching `X-Api-Key` header (`401` otherwise), except `GET /api/image/r/:id/:size`,
+the redirect meant for `<img src>`, which a browser cannot add a header to.
+`/healthcheck` and `/test` are open too. An empty `server.apiKey` (the default)
+leaves `/api` open and logs a warning at startup; deployed stacks set it as
+`server__apiKey=[SECRET]:/run/secrets/…`.
+
 ### `GET /healthcheck`
 Returns `200 OK` with body `OK`. Used by Docker healthchecks and load balancers.
 
@@ -163,14 +170,16 @@ All JSON key names are **camelCase** and match the original TypeScript service e
 ```json
 {
   "server": {
-    "port": 3000
+    "port": 3000,
+    "apiKey": ""
   },
   "log": {
     "level": "info"
   },
   "imageMetadata": {
     "parentPath": "/metadata",
-    "storage": "file"
+    "storage": "db",
+    "allowLocalDisk": "false"
   },
   "imagemagick": {
     "bin": "/usr/local/bin/magick"
@@ -244,7 +253,9 @@ All JSON key names are **camelCase** and match the original TypeScript service e
 
 | Key | Description |
 |---|---|
-| `imageMetadata.storage` | `"file"` stores JSON on disk at `parentPath`; `"db"` uses PostgreSQL |
+| `server.apiKey` | Shared secret required in `X-Api-Key` on `/api` (except the `/r/` redirect). Empty = open, with a startup warning |
+| `imageMetadata.storage` | `"db"` (default) uses PostgreSQL; `"file"` stores JSON on disk at `parentPath`, dev only: refused at startup unless `imageMetadata.allowLocalDisk` is `true` |
+| `imageMetadata.allowLocalDisk` | Dev-only opt-in for `storage: "file"`. Never set it in a deployed config |
 | `resize.processing` | `"deferred"` skips transcoding on upload unless `forceImmediateResize` asks for it; any other value transcodes immediately. Either way an explicit variant list on the request wins. |
 | `resize.sizeKeys` | Comma-separated list of size keys used for the `default` category |
 | `resize.scalingSets` | Map of `{ "categoryName": "key1,key2" }` for non-default categories |
@@ -320,7 +331,7 @@ The runtime image does **not** use musl/Alpine; `debian:bookworm-slim` provides 
 ## Metadata backends
 
 ### File backend (`imageMetadata.storage = "file"`)
-Image records are stored as JSON files at `{parentPath}/{id}.json`. No database required. Suitable for development and single-instance deployments.
+Image records are stored as JSON files at `{parentPath}/{id}.json`. No database required. **Local development only**: the service refuses to start with it unless `imageMetadata.allowLocalDisk=true` (as `scripts/local-env.sh` sets), and logs a loud warning when it does. Metadata on a container's disk is lost on every roll and not shared between replicas.
 
 ### PostgreSQL backend (`imageMetadata.storage = "db"`)
 Migrations run automatically on startup. Schema:
