@@ -38,6 +38,9 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs
 RUN cargo build --release --locked 2>&1 | tail -5
+# Dev-dependencies too (archunit, syn), so the architecture-test step below
+# only compiles the test binary.
+RUN cargo test --release --locked --no-run
 RUN rm -rf src
 
 # Build the application
@@ -45,10 +48,15 @@ COPY src ./src
 COPY migrations ./migrations
 COPY static ./static
 COPY config.json ./
+COPY tests ./tests
 
-# Touch main.rs so cargo re-links against the real source
-RUN touch src/main.rs
+# COPY keeps the sources' original mtimes, older than the stub build, so touch
+# every crate source to make cargo rebuild against the real code.
+RUN find src -name '*.rs' -exec touch {} +
 RUN cargo build --release --locked
+# Architecture guards (layering, 12-factor, observability; tests/architecture.rs):
+# a violation fails the image build.
+RUN cargo test --release --locked --test architecture
 
 # ─── Stage 3: Runtime (debian:bookworm-slim, glibc, no musl) ─────────────────
 FROM debian:bookworm-slim AS runtime

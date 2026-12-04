@@ -24,6 +24,7 @@ impl ImageMagickService {
     /// Resize `source` to `w`x`h` pixels, writing a temp file with `ext` extension.
     /// Pass `w <= 0` and `h <= 0` to skip resizing (copy/convert only).
     /// Returns the path of the output temp file; caller is responsible for deletion.
+    #[tracing::instrument(skip_all, name = "image.magick.resize")]
     pub async fn resize_image(
         &self,
         source: &Path,

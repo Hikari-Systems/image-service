@@ -10,6 +10,7 @@ use crate::services::svg_sanitiser::sanitise_svg;
 use crate::state::AppState;
 
 /// Augment an `ImageRecord` with a pre-signed CloudFront URL for the original file.
+#[tracing::instrument(skip_all, name = "image.descriptor")]
 pub async fn get_image_descriptor_with_download_url(
     img: Option<ImageRecord>,
     state: &AppState,
@@ -168,6 +169,7 @@ fn split_keys(raw: &str) -> Vec<String> {
 /// Upload the local file to S3, upsert image metadata, then produce whichever
 /// variants `selection` asks for.
 #[allow(clippy::too_many_arguments)]
+#[tracing::instrument(skip_all, name = "image.process")]
 pub async fn process_image(
     local_source_path: &Path,
     source_extension: &str,
@@ -273,6 +275,7 @@ fn servable_mime_for_extension(ext: &str) -> Option<&'static str> {
 /// Produce the variants `selection` asks for: the original derivative and/or any of
 /// the size variants configured for the category. Variants left out are untouched —
 /// whatever an earlier pass stored for them survives into the updated record.
+#[tracing::instrument(skip_all, name = "image.transcode")]
 async fn transcode_image(
     local_source_path: &Path,
     to_overwrite: ImageRecord,
@@ -451,6 +454,7 @@ async fn transcode_image(
 }
 
 /// Produce one scaled variant, upload to S3, return the ScaledImage descriptor.
+#[tracing::instrument(skip_all, name = "image.scale", fields(image.size = %size_key))]
 async fn scale_one(
     source: PathBuf,
     size_key: String,
@@ -505,6 +509,7 @@ async fn scale_one(
 /// Trigger a transcode for an image that already has a downloaded or source path.
 /// Downloads the file if necessary, then calls `transcode_image`. The selection can
 /// be every variant, or a narrower one to complete only what an earlier pass deferred.
+#[tracing::instrument(skip_all, name = "image.full_transcode")]
 pub async fn full_transcode(
     image_item: ImageRecord,
     selection: &ResizeSelection,

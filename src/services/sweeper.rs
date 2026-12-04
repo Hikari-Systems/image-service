@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{Duration as ChronoDuration, Utc};
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, warn, Instrument};
 
 use crate::config::ResizeConfig;
 use crate::helpers::transcode::{full_transcode, ResizeSelection, ORIGINAL_KEY};
@@ -56,7 +56,7 @@ pub fn spawn(state: Arc<AppState>) {
         cfg.interval_seconds, cfg.batch_size, cfg.lease_seconds
     );
 
-    tokio::spawn(async move {
+    let sweep = async move {
         // Offset the first pass so a whole fleet restarting together does not
         // stampede the same rows (they would not collide — SKIP LOCKED sees to
         // that — but they would all wake into the same database at once).
@@ -68,7 +68,11 @@ pub fn spawn(state: Arc<AppState>) {
             }
             tokio::time::sleep(interval).await;
         }
-    });
+    };
+    // Carry the spawning context, not a new span: the loop runs for the
+    // process's life, so a span around it would never close. Each pass is its
+    // own `image.transcode_sweep.pass` span.
+    tokio::spawn(sweep.in_current_span());
 }
 
 /// Run a single pass and return, for the `server transcode-sweep [n]` subcommand.
@@ -80,6 +84,7 @@ pub fn spawn(state: Arc<AppState>) {
 ///
 /// It is still gated on the backend, because without an exclusive claim a second
 /// caller would duplicate the work rather than skip it.
+#[tracing::instrument(skip_all, name = "image.transcode_sweep.run_once")]
 pub async fn run_once(
     state: &AppState,
     batch: Option<u32>,
@@ -158,6 +163,9 @@ async fn pass(state: &AppState) -> anyhow::Result<()> {
 
 /// One pass: claim up to `batch`, complete each image's missing variants. Returns
 /// how many were claimed, so the one-shot entry point can report it.
+// `debug` like the claim it wraps: every replica polls each interval, mostly
+// to find nothing. Each claimed image is still its own `image.full_transcode` span.
+#[tracing::instrument(skip_all, level = "debug", name = "image.transcode_sweep.pass")]
 async fn pass_with(state: &AppState, batch: u32) -> anyhow::Result<usize> {
     let cfg = &state.config.resize.transcode_sweep;
     let (expected, default_expected) = expected_variants(&state.config.resize);

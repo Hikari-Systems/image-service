@@ -5,6 +5,7 @@ use tokio::fs;
 
 /// Sanitise an SVG file using `ammonia`, writing the clean output to a new temp file.
 /// Returns the path of the sanitised file; caller is responsible for deletion.
+#[tracing::instrument(skip_all, name = "image.svg.sanitise")]
 pub async fn sanitise_svg(input: &Path) -> Result<PathBuf> {
     let raw = fs::read_to_string(input)
         .await

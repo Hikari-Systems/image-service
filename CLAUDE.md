@@ -84,11 +84,78 @@ Use **runtime queries** (`query_as::<_, Row>(sql).bind(value)`) not compile-time
 
 ---
 
+## Running tests
+
+```
+cargo test
+cargo test --test architecture   # architecture guards only
+cargo clippy --all-targets --all-features -- -D warnings
+```
+
+## Architecture guards
+
+**Archetype: data service, MEDIA variant.** It owns the image metadata
+(Postgres via sqlx when `imageMetadata.storage` is `"db"`, schema in
+`migrations/` applied at startup with `sqlx::migrate!`; JSON files when it is
+`"file"`) and presents REST operations on images. As a media service it also
+moves bytes: one named fetch module, one named storage module, one named
+process module. No sessions, no user identity (API-key auth only), no GraphQL.
+Controllers and MCP servers enforce different rules; see the `hs-rust-archunit`
+skill.
+
+`tests/architecture.rs` uses ArchUnitRust (`archunit` dev-dependency). The
+Dockerfile runs it, so a violation fails the image build. It enforces:
+
+- **Layers:** `routes/**` (actix-web REST) and `services/sweeper.rs` (the
+  transcode sweep job) → `helpers/**` (media pipeline) → `state.rs` →
+  `services/*` adapters (s3, downloader, imagemagick, cloudfront, svg_sanitiser)
+  → `traced.rs`/`config.rs`; `models/**` (entities: `ImageBackend` + db/file
+  impls) at the bottom, depending on nothing. `config.rs` is a leaf of typed
+  sections injected via constructors/`AppState`. `main.rs` is the composition
+  root and sits outside every layer. No cycles.
+- **Crate confinement:** sqlx only in `models/**` and `main.rs`; routes hold no
+  SQL text. actix-web only in `routes/**` and `main.rs`; actix-multipart only in
+  `routes/**`. MEDIA variant: reqwest only in `services/downloader.rs` (the fetch
+  module), the AWS SDK only in `services/s3.rs` (the storage module), process
+  spawning only in `services/imagemagick.rs`. hs_utils only in `main.rs`,
+  `config.rs`, `traced.rs` and the fetch module. No tokio in routes. Banned:
+  axum, async-graphql, rmcp, session/identity (Kratos/Hydra, session stores,
+  JWT), other DB/cache crates.
+- **12-factor:** env access only in `config.rs`/`main.rs`. No hard-coded URLs in
+  routes/models/services/helpers. No shared mutable statics. Only `main.rs`
+  binds a port (`hs_utils::server::run`, actix's graceful SIGTERM drain) and
+  the OTel guard is flushed under a deadline by `flush_otel`. No `println!`
+  outside `main.rs`. No file-logging crates. Filesystem: writes only in the
+  MEDIA scratch files (per-request temp files: `routes/image.rs`,
+  `helpers/transcode.rs`, `services/{downloader,imagemagick,svg_sanitiser}.rs`)
+  and the legacy file metadata backend; reads additionally in `config.rs`,
+  `services/s3.rs` (uploads a scratch file), `services/cloudfront.rs`
+  (`privateKeyFile`) and `services/sweeper.rs` (`/proc/loadavg`).
+- **Exception (HIK-757 follow-up):** `models/image_file.rs`, the
+  `imageMetadata.storage: "file"` backend, keeps metadata as JSON files on a
+  volume (stateful, factor VI). Kept because the option is part of the drop-in
+  contract; production runs `storage: "db"`.
+- **Observability contract:** `hs_utils::otel::init` at startup; every request
+  is a server span (`.wrap(hs_utils::otel::actix_trace())`); outbound fetches
+  use `.send_traced_opaque()`; every S3 SDK `.send()` is
+  `.traced(crate::traced::s3(..))` (a `client_span`); every entity operation is
+  a `db.image.<op>` span (`db.system.name` `postgresql` / `filesystem`); the
+  media pipeline entry points are `image.*` spans (`image.process`,
+  `image.full_transcode`, `image.transcode`, `image.scale`, `image.descriptor`,
+  `image.magick.resize`, `image.svg.sanitise`, `image.transcode_sweep.run_once`,
+  debug-level `image.transcode_sweep.pass`); each spawned task is `.instrument`ed
+  or `.in_current_span()`; `config.json` declares `otel.serviceName`.
+
+If a change trips a guard, fix the design rather than the test. Loosen a rule only
+as a deliberate, reviewed decision.
+
+---
+
 ## Docker build notes
 
 Three-stage build:
 1. `imagemagick` — builds ImageMagick from source, produces a static binary at `/usr/local/bin/magick`
-2. `builder` — Rust build stage. Uses stub `src/main.rs` (`fn main() {}`) + `cargo build --release --locked` to cache dependency compilation before copying real source. Real source is compiled with `touch src/main.rs && cargo build --release --locked`.
+2. `builder` — Rust build stage. Uses stub `src/main.rs` (`fn main() {}`) + `cargo build --release --locked` to cache dependency compilation before copying real source. The stub layer also runs `cargo test --release --locked --no-run` so dev-dependencies (archunit) are cached. Real source is compiled after `find src -name '*.rs' -exec touch {} +` (COPY keeps old mtimes; without the touch cargo ships the stub), then `cargo test --release --locked --test architecture` gates the image on the architecture guards.
 3. `runtime` — `debian:bookworm-slim` (not Alpine/musl). Copies binary, ImageMagick, config, migrations, and shared libs.
 
 **Do not attempt static linking with `x86_64-unknown-linux-gnu` + `target-feature=+crt-static`.** Proc-macro crates (`actix-macros`) require the dynamic linker at build time and will fail. Static linking requires musl (`x86_64-unknown-linux-musl` target), which is intentionally avoided here.
