@@ -26,7 +26,7 @@ aws-credential-types = "1"
 # is re-exported as `rsa::signature`.
 rsa              = { version = "0.10", features = ["pkcs1v15"] }
 sha1             = { version = "0.11", features = ["oid"] }
-base64           = "0.22"
+base64           = "0.23"
 rand             = "0.8"
 ammonia          = "4"
 tempfile         = "3"
