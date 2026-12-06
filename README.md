@@ -110,6 +110,23 @@ Same as the redirect endpoint but returns JSON instead of redirecting.
 
 ---
 
+### `POST /api/image/s/batch`
+Resolve many image URLs in one request: the batch form of `GET /api/image/s/:id/:size`, for a page showing many images. Every distinct id is fetched in one metadata lookup.
+
+**Request body**
+```json
+{ "requests": [ { "id": "6a2ecdd6-63ee-47df-a886-0ba95e5cdeb4", "size": "small" }, ... ] }
+```
+
+**Response `200 OK`**: one entry per request, in the same order, each resolved with the same fallback as the single route (exact size → original → downloaded → sourceUrl).
+```json
+{ "urls": [ "https://cdn.example.com/...?Expires=...&Signature=...", null ] }
+```
+
+An entry is `null` when its id is not a UUID, does not exist, has no usable path, or fails to sign; one bad entry never fails the batch. An empty `requests` list returns `{"urls":[]}`. More than 500 entries is a `400`.
+
+---
+
 ### `POST /api/image/:id/transcode`
 Trigger a transcode for an existing image that has already been uploaded. Downloads the source from CloudFront/S3, runs the requested size variants, updates metadata. With no query params it runs every configured variant, as before.
 

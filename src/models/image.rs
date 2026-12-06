@@ -52,6 +52,11 @@ pub struct ExpectedVariants {
 #[async_trait]
 pub trait ImageBackend: Send + Sync {
     async fn get(&self, id: &str) -> Result<Option<ImageRecord>>;
+
+    /// Fetch every image in `ids` that exists, in one round trip where the
+    /// backend allows it. Missing ids are simply absent from the result, and the
+    /// result's order is unspecified: callers match records back by `id`.
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<ImageRecord>>;
     async fn upsert(&self, image: ImageRecord) -> Result<ImageRecord>;
 
     /// Atomically take ownership of up to `limit` images whose variants are

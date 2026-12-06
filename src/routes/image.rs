@@ -1,15 +1,18 @@
 use actix_multipart::Multipart;
 use actix_web::{web, HttpResponse};
 use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use tempfile::Builder as TempBuilder;
 use tracing::{debug, error};
+use uuid::Uuid;
 
 use crate::helpers::transcode::{
     extension_from_path, full_transcode, get_image_descriptor_with_download_url, process_image,
     ResizeSelection, ORIGINAL_KEY,
 };
-use crate::models::image::ScaledImage;
+use crate::models::image::{ImageRecord, ScaledImage};
 use crate::state::AppState;
 
 /// The browser-facing route, registered at its full path outside the keyed `/api`
@@ -22,7 +25,10 @@ pub fn configure_public(cfg: &mut web::ServiceConfig) {
 /// The keyed routes, relative to the `/api` scope `main.rs` mounts them under.
 pub fn configure(cfg: &mut web::ServiceConfig) {
     // Transcode must come before /{id} to avoid being swallowed by the wildcard segment.
-    cfg.route("/image/{id}/transcode", web::post().to(transcode_handler))
+    // The batch lookup is registered first too: no current pattern can match
+    // `/image/s/batch` as a POST, but it must stay that way if one is added.
+    cfg.route("/image/s/batch", web::post().to(get_signed_urls_batch))
+        .route("/image/{id}/transcode", web::post().to(transcode_handler))
         .route("/image/s/{id}/{size}", web::get().to(get_signed_url))
         .route("/image/{id}", web::get().to(get_image))
         .route("/image/{category}", web::post().to(upload_image));
@@ -86,7 +92,7 @@ async fn get_signed_url(
     }
 }
 
-/// Shared logic: find the best available URL for an image at a requested size.
+/// Look up one image and resolve its URL at `size`.
 /// Returns None if the image record doesn't exist.
 async fn resolve_image_url(
     id: &str,
@@ -98,6 +104,22 @@ async fn resolve_image_url(
         return Ok(None);
     };
 
+    match url_for_record(&image, size, state)? {
+        Some(url) => Ok(Some(url)),
+        None => Err(anyhow::anyhow!("No usable image data for image {}", id)),
+    }
+}
+
+/// The best available URL for an image record at a requested size, shared by the
+/// single and batch lookups so they can never disagree. Falls back through the
+/// exact resized size, then `originalS3Path`, then `downloadedS3Path` (each signed),
+/// then a non-empty `sourceUrl` as-is. Returns None if the record has none of them;
+/// an error only if signing fails.
+fn url_for_record(
+    image: &ImageRecord,
+    size: &str,
+    state: &AppState,
+) -> anyhow::Result<Option<String>> {
     // 1. Try the exact requested size
     let scaled: Vec<&ScaledImage> = image
         .resized_files
@@ -144,7 +166,88 @@ async fn resolve_image_url(
         }
     }
 
-    Err(anyhow::anyhow!("No usable image data for image {}", id))
+    Ok(None)
+}
+
+/// The most entries one batch request may ask for.
+pub const MAX_BATCH_URLS: usize = 500;
+
+#[derive(Debug, Deserialize)]
+struct BatchUrlRequest {
+    requests: Vec<BatchUrlEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BatchUrlEntry {
+    id: String,
+    size: String,
+}
+
+#[derive(Debug, Serialize)]
+struct BatchUrlResponse {
+    urls: Vec<Option<String>>,
+}
+
+/// POST /api/image/s/batch — resolve many image URLs in one request.
+///
+/// Body `{"requests":[{"id","size"},...]}`; response `{"urls":[...]}` in the same
+/// order and length, each entry resolved exactly as `GET /api/image/s/:id/:size`
+/// would. An entry is null when its id is not a UUID, does not exist, has no usable
+/// path, or fails to sign; one bad entry never fails the batch. All distinct ids are
+/// fetched in a single backend call.
+async fn get_signed_urls_batch(
+    body: web::Json<BatchUrlRequest>,
+    state: web::Data<AppState>,
+) -> HttpResponse {
+    let requests = body.into_inner().requests;
+    if requests.len() > MAX_BATCH_URLS {
+        return HttpResponse::BadRequest().body(format!(
+            "Too many requests in batch: {} (maximum {})",
+            requests.len(),
+            MAX_BATCH_URLS
+        ));
+    }
+    debug!("Get signed urls for a batch of {}", requests.len());
+
+    let parsed: Vec<Option<Uuid>> = requests.iter().map(|r| r.id.parse().ok()).collect();
+    let unique: Vec<Uuid> = parsed
+        .iter()
+        .flatten()
+        .copied()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let records: HashMap<Uuid, ImageRecord> = match state.backend.get_many(&unique).await {
+        Ok(found) => found
+            .into_iter()
+            .filter_map(|r| r.id.map(|id| (id, r)))
+            .collect(),
+        Err(e) => {
+            error!("Error getting {} images for batch: {}", unique.len(), e);
+            return HttpResponse::InternalServerError().finish();
+        }
+    };
+
+    let urls = requests
+        .iter()
+        .zip(&parsed)
+        .map(|(req, uuid)| {
+            let image = records.get(uuid.as_ref()?)?;
+            match url_for_record(image, &req.size, &state) {
+                Ok(url) => url,
+                Err(e) => {
+                    error!(
+                        "Error signing url for image id={} size={}: {}",
+                        req.id, req.size, e
+                    );
+                    None
+                }
+            }
+        })
+        .collect();
+
+    HttpResponse::Ok().json(BatchUrlResponse { urls })
 }
 
 /// Resolve the variant-selection query parameters, rejecting any key the config does

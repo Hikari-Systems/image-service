@@ -49,6 +49,19 @@ impl ImageBackend for FileBackend {
         }
     }
 
+    /// One file per image, so there is no single read to batch: this reads each
+    /// file in turn. Fine for the dev-only backend it is.
+    #[tracing::instrument(skip_all, name = "db.image.get_many", fields(db.system.name = "filesystem"))]
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<ImageRecord>> {
+        let mut records = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = self.get(&id.to_string()).await? {
+                records.push(record);
+            }
+        }
+        Ok(records)
+    }
+
     #[tracing::instrument(skip_all, name = "db.image.upsert", fields(db.system.name = "filesystem"))]
     async fn upsert(&self, image: ImageRecord) -> Result<ImageRecord> {
         let record = ImageRecord {

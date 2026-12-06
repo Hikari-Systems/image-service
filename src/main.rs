@@ -313,4 +313,188 @@ mod tests {
         let redirect = "/api/image/r/00000000-0000-4000-8000-000000000000/small";
         assert_eq!(status("k3y", redirect, None).await, StatusCode::NOT_FOUND);
     }
+
+    // ---- POST /api/image/s/batch ----
+
+    use models::image::{ImageRecord, ScaledImage};
+    use serde_json::{json, Value};
+
+    const BATCH: &str = "/api/image/s/batch";
+    /// Has a thumbnail and an original.
+    const FULL: &str = "11111111-1111-4111-8111-111111111111";
+    /// Original only.
+    const ORIG_ONLY: &str = "22222222-2222-4222-8222-222222222222";
+    /// Downloaded source only.
+    const DL_ONLY: &str = "33333333-3333-4333-8333-333333333333";
+    /// A record with no usable path at all.
+    const EMPTY: &str = "44444444-4444-4444-8444-444444444444";
+    const MISSING: &str = "55555555-5555-4555-8555-555555555555";
+
+    fn record(id: &str, thumb: bool, orig: bool, dl: bool) -> ImageRecord {
+        ImageRecord {
+            id: Some(id.parse().unwrap()),
+            category: Some("photo".to_string()),
+            resized_files: thumb.then(|| {
+                vec![ScaledImage {
+                    size: "auctionThumbnail".to_string(),
+                    s3_path: format!("{id}-thumb.jpg"),
+                }]
+            }),
+            original_s3_path: orig.then(|| format!("{id}-orig.jpg")),
+            downloaded_s3_path: dl.then(|| format!("{id}-dl.jpg")),
+            ..Default::default()
+        }
+    }
+
+    /// State over a dev-disk backend seeded with the records above. Unsigned
+    /// CloudFront with an empty base URL, so a path `p` resolves to `/p`.
+    async fn seeded_state(dir: &std::path::Path) -> web::Data<AppState> {
+        let st = state(dir);
+        for r in [
+            record(FULL, true, true, true),
+            record(ORIG_ONLY, false, true, true),
+            record(DL_ONLY, false, false, true),
+            record(EMPTY, false, false, false),
+        ] {
+            st.backend.upsert(r).await.unwrap();
+        }
+        st
+    }
+
+    /// The keyed app (key `k3y`) over [`seeded_state`].
+    macro_rules! seeded_app {
+        ($dir:expr) => {
+            test::init_service(
+                App::new()
+                    .app_data(seeded_state($dir).await)
+                    .configure(|c| configure_app(c, "k3y".to_string())),
+            )
+            .await
+        };
+    }
+
+    fn batch_req(body: Value) -> test::TestRequest {
+        test::TestRequest::post()
+            .uri(BATCH)
+            .insert_header(("X-Api-Key", "k3y"))
+            .set_json(body)
+    }
+
+    fn entries(pairs: &[(&str, &str)]) -> Value {
+        json!({ "requests": pairs.iter().map(|(id, size)| json!({"id": id, "size": size})).collect::<Vec<_>>() })
+    }
+
+    /// `POST /api/image/s/batch` reaches the batch handler, not the
+    /// `POST /api/image/{category}` upload (which would answer a JSON body with a
+    /// 400 multipart error), and sits behind the API key like its GET sibling.
+    #[actix_web::test]
+    async fn batch_route_reaches_the_batch_handler_not_upload() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = seeded_app!(dir.path());
+
+        let resp =
+            test::call_service(&app, batch_req(json!({ "requests": [] })).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(body, json!({ "urls": [] }));
+
+        let unkeyed = test::TestRequest::post()
+            .uri(BATCH)
+            .set_json(json!({ "requests": [] }))
+            .to_request();
+        assert_eq!(
+            test::call_service(&app, unkeyed).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    /// Order and length follow the request; missing, malformed and path-less
+    /// entries are null without failing the rest; a repeated id resolves twice.
+    #[actix_web::test]
+    async fn a_mixed_batch_keeps_order_and_nulls_the_bad_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = seeded_app!(dir.path());
+
+        let resp = test::call_service(
+            &app,
+            batch_req(entries(&[
+                (FULL, "auctionThumbnail"),
+                (MISSING, "auctionThumbnail"),
+                ("not-a-uuid", "auctionThumbnail"),
+                (EMPTY, "auctionThumbnail"),
+                (FULL, "auctionThumbnail"),
+                (ORIG_ONLY, "auctionThumbnail"),
+            ]))
+            .to_request(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(
+            body,
+            json!({ "urls": [
+                format!("/{FULL}-thumb.jpg"),
+                null,
+                null,
+                null,
+                format!("/{FULL}-thumb.jpg"),
+                format!("/{ORIG_ONLY}-orig.jpg"),
+            ]})
+        );
+    }
+
+    /// Each entry falls back exactly as `GET /api/image/s/{id}/{size}` does:
+    /// exact size, then original, then downloaded. Checked against that route.
+    #[actix_web::test]
+    async fn batch_size_fallback_matches_the_single_route() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = seeded_app!(dir.path());
+
+        let pairs = [
+            (FULL, "auctionThumbnail"),
+            (FULL, "auctionLarge"),
+            (ORIG_ONLY, "auctionThumbnail"),
+            (DL_ONLY, "auctionThumbnail"),
+        ];
+        let resp = test::call_service(&app, batch_req(entries(&pairs)).to_request()).await;
+        let body: Value = test::read_body_json(resp).await;
+        let urls = body["urls"].as_array().unwrap();
+        assert_eq!(
+            urls,
+            &vec![
+                json!(format!("/{FULL}-thumb.jpg")),
+                json!(format!("/{FULL}-orig.jpg")),
+                json!(format!("/{ORIG_ONLY}-orig.jpg")),
+                json!(format!("/{DL_ONLY}-dl.jpg")),
+            ]
+        );
+
+        for ((id, size), batch_url) in pairs.iter().zip(urls) {
+            let req = test::TestRequest::get()
+                .uri(&format!("/api/image/s/{id}/{size}"))
+                .insert_header(("X-Api-Key", "k3y"))
+                .to_request();
+            let single: Value = test::call_and_read_body_json(&app, req).await;
+            assert_eq!(&single["url"], batch_url, "{id} {size}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn a_batch_over_the_limit_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = seeded_app!(dir.path());
+        let max = routes::image::MAX_BATCH_URLS;
+
+        let at_limit = vec![(FULL, "auctionThumbnail"); max];
+        let resp = test::call_service(&app, batch_req(entries(&at_limit)).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: Value = test::read_body_json(resp).await;
+        assert_eq!(body["urls"].as_array().unwrap().len(), max);
+
+        let over = vec![(FULL, "auctionThumbnail"); max + 1];
+        let resp = test::call_service(&app, batch_req(entries(&over)).to_request()).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let msg = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
+        assert!(msg.contains("maximum 500"), "{msg}");
+    }
 }

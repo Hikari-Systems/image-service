@@ -156,6 +156,28 @@ impl ImageBackend for DbBackend {
         }
     }
 
+    #[tracing::instrument(skip_all, name = "db.image.get_many", fields(db.system.name = "postgresql"))]
+    async fn get_many(&self, ids: &[Uuid]) -> Result<Vec<ImageRecord>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let rows = sqlx::query_as::<_, ImageRow>(
+            r#"
+            SELECT id, category, source_url, downloaded_s3_path, original_s3_path,
+                   resized_files, avoid_resize_until, created_at
+            FROM image
+            WHERE id = ANY($1)
+            "#,
+        )
+        .bind(ids)
+        .fetch_all(&self.pool)
+        .await
+        .context("DB error fetching images")?;
+
+        rows.into_iter().map(row_to_record).collect()
+    }
+
     #[tracing::instrument(skip_all, name = "db.image.upsert", fields(db.system.name = "postgresql"))]
     async fn upsert(&self, image: ImageRecord) -> Result<ImageRecord> {
         let id = image.id.unwrap_or_else(Uuid::new_v4);
@@ -195,5 +217,64 @@ impl ImageBackend for DbBackend {
         .context("DB error upserting image")?;
 
         row_to_record(row)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs only when `TEST_DATABASE_URL` points at a disposable Postgres
+    /// (e.g. `docker run -e POSTGRES_PASSWORD=pw -p 5432:5432 postgres:18`);
+    /// skipped otherwise, so a plain `cargo test` needs no database.
+    async fn test_backend() -> Option<DbBackend> {
+        let url = std::env::var("TEST_DATABASE_URL").ok()?;
+        let pool = PgPool::connect(&url)
+            .await
+            .expect("connect TEST_DATABASE_URL");
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .expect("migrate");
+        Some(DbBackend::new(pool))
+    }
+
+    fn record(path: &str) -> ImageRecord {
+        ImageRecord {
+            id: Some(Uuid::new_v4()),
+            category: Some("photo".to_string()),
+            original_s3_path: Some(path.to_string()),
+            resized_files: Some(vec![ScaledImage {
+                size: "small".to_string(),
+                s3_path: format!("{path}-small"),
+            }]),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn get_many_returns_each_existing_row_once() {
+        let Some(db) = test_backend().await else {
+            return;
+        };
+        let a = db.upsert(record("a")).await.unwrap();
+        let b = db.upsert(record("b")).await.unwrap();
+        let (a_id, b_id) = (a.id.unwrap(), b.id.unwrap());
+
+        let found = db
+            .get_many(&[a_id, Uuid::new_v4(), b_id, a_id])
+            .await
+            .unwrap();
+        let mut ids: Vec<Uuid> = found.iter().filter_map(|r| r.id).collect();
+        ids.sort();
+        let mut want = vec![a_id, b_id];
+        want.sort();
+        assert_eq!(ids, want);
+
+        let got_a = found.iter().find(|r| r.id == Some(a_id)).unwrap();
+        assert_eq!(got_a.original_s3_path.as_deref(), Some("a"));
+        assert_eq!(got_a.resized_files.as_ref().unwrap()[0].s3_path, "a-small");
+
+        assert!(db.get_many(&[]).await.unwrap().is_empty());
     }
 }
