@@ -1,13 +1,20 @@
 {
   "server": {
-    "port": 3000
+    "port": 3000,
+    "apiKey": ""
   },
   "log": {
     "level": "debug"
   },
+  "otel": {
+    "enabled": "false",
+    "serviceName": "image-service",
+    "level": "info"
+  },
   "imageMetadata": {
     "parentPath": "/metadata",
-    "storage": "file"
+    "storage": "db",
+    "allowLocalDisk": "false"
   },
   "imagemagick": {
     "bin": "/usr/local/bin/magick"
@@ -17,7 +24,8 @@
     "bucketName": "",
     "accessKeyId": "",
     "secretAccessKey": "",
-    "region": "us-east-1"
+    "region": "us-east-1",
+    "endpointUrl": ""
   },
   "cloudfront": {
     "url": "",
@@ -39,7 +47,8 @@
     },
     "minpool": 0,
     "maxpool": 10,
-    "debug": false
+    "debug": false,
+    "slowqueryms": 250
   },
   "resize": {
     "processing": "deferred",
@@ -50,6 +59,12 @@
       "mimeType": "image/png",
       "extension": ".png",
       "extraOpts": ""
+    },
+    "transcodeSweep": {
+      "enabled": "false",
+      "intervalSeconds": "60",
+      "batchSize": "2",
+      "leaseSeconds": "300"
     },
     "small": {
       "width": 100,

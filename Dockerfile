@@ -11,7 +11,12 @@ RUN apt-get update && apt-get install -y \
     librsvg2-dev libxml2-dev libopenexr-dev \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl -L https://imagemagick.org/archive/ImageMagick.tar.gz | tar xz
+# imagemagick.org/archive/ moved to GitHub Pages and now 404s, so source comes
+# from the GitHub release tags instead. Pinned for reproducible builds — bump
+# deliberately rather than tracking latest. `-f` makes curl fail on an HTTP
+# error rather than piping an HTML error page into tar.
+ARG IMAGEMAGICK_VERSION=7.1.2-28
+RUN curl -fL https://github.com/ImageMagick/ImageMagick/archive/refs/tags/${IMAGEMAGICK_VERSION}.tar.gz | tar xz
 RUN cd ImageMagick-* && \
     ./configure \
         --prefix=/opt/imagemagick \
@@ -33,6 +38,9 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && echo 'fn main() {}' > src/main.rs
 RUN cargo build --release --locked 2>&1 | tail -5
+# Dev-dependencies too (archunit, syn), so the architecture-test step below
+# only compiles the test binary.
+RUN cargo test --release --locked --no-run
 RUN rm -rf src
 
 # Build the application
@@ -40,10 +48,15 @@ COPY src ./src
 COPY migrations ./migrations
 COPY static ./static
 COPY config.json ./
+COPY tests ./tests
 
-# Touch main.rs so cargo re-links against the real source
-RUN touch src/main.rs
+# COPY keeps the sources' original mtimes, older than the stub build, so touch
+# every crate source to make cargo rebuild against the real code.
+RUN find src -name '*.rs' -exec touch {} +
 RUN cargo build --release --locked
+# Architecture guards (layering, 12-factor, observability; tests/architecture.rs):
+# a violation fails the image build.
+RUN cargo test --release --locked --test architecture
 
 # ─── Stage 3: Runtime (debian:bookworm-slim, glibc, no musl) ─────────────────
 FROM debian:bookworm-slim AS runtime
