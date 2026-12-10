@@ -1777,8 +1777,8 @@ dependencies = [
 
 [[package]]
 name = "hs-utils"
-version = "0.45.0"
-source = "git+https://github.com/Hikari-Systems/hs-utils-rs?tag=v0.45.0#ea6842064df1c37f653a630c3ef2bae5f26d829f"
+version = "0.46.0"
+source = "git+https://github.com/Hikari-Systems/hs-utils-rs?tag=v0.46.0#22b1133186c37b53afbfb7a8f148bc64f8e967d5"
 dependencies = [
  "actix-http",
  "actix-service",
