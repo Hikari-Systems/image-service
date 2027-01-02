@@ -699,6 +699,62 @@ fn is_async_fn(t: &str) -> bool {
     is_pub_async_fn(t) || t.starts_with("async fn ")
 }
 
+// ─── D. Test separation (universal) ─────────────────────────────────────────────
+// Paste under the twelve_factor module in tests/architecture.rs.
+mod test_separation {
+    use super::*;
+
+    /// Test modules are compiled only for tests, so fakes and fixtures never ship.
+    #[test]
+    fn test_modules_are_cfg_test() {
+        let rule = project_files().in_path("src/**").should().adhere_to(
+            |f: &FileInfo| {
+                let mut gated = false;
+                for l in f.content.lines().map(str::trim) {
+                    if l.starts_with("#[cfg(") && l.contains("test") {
+                        gated = true;
+                    } else if l.starts_with("#[") || l.starts_with("//") || l.is_empty() {
+                        // Other attributes and comments may sit between the two.
+                    } else {
+                        let name = l
+                            .trim_start_matches("pub(crate) ")
+                            .trim_start_matches("pub ")
+                            .strip_prefix("mod ")
+                            .map(|r| r.trim_end_matches(['{', ';', ' ']));
+                        if !gated && name.is_some_and(|n| n == "tests" || n.ends_with("_tests")) {
+                            return false;
+                        }
+                        gated = false;
+                    }
+                }
+                true
+            },
+            "put #[cfg(test)] on every test module",
+        );
+        assert_passes!(rule);
+    }
+
+    /// The shipped code is the tested code: nothing switches on "am I under test".
+    #[test]
+    fn production_code_has_no_test_switches() {
+        let rule = project_files().in_path("src/**").should().adhere_to(
+            |f: &FileInfo| contains_none(f, &["cfg!(test)"]),
+            "not behave differently under test: inject the difference instead",
+        );
+        assert_passes!(rule);
+    }
+
+    /// A skipped test says why, so it isn't forgotten.
+    #[test]
+    fn ignored_tests_say_why() {
+        let rule = project_files().in_path("src/**").should().adhere_to(
+            |f: &FileInfo| !f.content.lines().any(|l| l.trim() == "#[ignore]"),
+            "give a reason: #[ignore = \"needs a live database\"]",
+        );
+        assert_passes!(rule);
+    }
+}
+
 /// An instrument attribute whose span name starts with `prefix`
 /// (`#[tracing::instrument(..., name = "db.image.get", ...)]` or `#[instrument(...)]`).
 fn has_named_span(block: &str, prefix: &str) -> bool {

@@ -8,6 +8,16 @@ on:
       - '*'
 
 jobs:
+  opengrep:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/opengrep.yml
+
+  guardrails:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/guardrails.yml
+
   build:
     runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')[matrix.runner] || (contains(matrix.runner, 'arm64') && 'ubuntu-24.04-arm' || 'ubuntu-latest') }}
     timeout-minutes: 40
@@ -40,7 +50,7 @@ jobs:
   merge-manifest:
     runs-on: ${{ fromJSON(vars.RUNNER_MAP || '{}')['linux-any-light'] || 'ubuntu-latest' }}
     timeout-minutes: 10
-    needs: build
+    needs: [build, opengrep, guardrails]
     steps:
       - name: Merge the platform digests and tag the image
         uses: hikari-systems/hs-ci-actions/merge-manifest@v1

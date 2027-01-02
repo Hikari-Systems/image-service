@@ -7,8 +7,11 @@ services:
       # Env vars use __ as path separator with exact camelCase key names
       # matching the config.json structure, e.g. imageMetadata__parentPath.
       log__level: info
-      # Traces and metrics stay off locally; point otel__endpoint at a Collector to try them.
-      otel__enabled: "false"
+      # Traces to Jaeger, metrics and logs to dev/out (see otel-collector below).
+      otel__enabled: "true"
+      otel__endpoint: "http://otel-collector:4318"
+      otel__apiKeyRequired: "false"
+      otel__environment: "local"
       imageMetadata__storage: db
       # imageMetadata__parentPath: /metadata
       db__host: postgres
@@ -39,6 +42,8 @@ services:
       start_period: 15s
       retries: 10
     depends_on:
+      otel-collector:
+        condition: service_started
       postgres:
         condition: service_healthy
       minio-init:
@@ -88,6 +93,24 @@ services:
       interval: 5s
       timeout: 5s
       retries: 10
+
+  # OTLP/HTTP, also published on the host for `cargo run`
+  # (otel__endpoint=http://localhost:4318). Spans go to Jaeger and
+  # dev/out/otel-traces.jsonl, metrics and logs to dev/out (dev/local/otel-collector.yaml).
+  otel-collector:
+    image: otel/opentelemetry-collector-contrib:0.165.0
+    command: ["--config=/etc/otelcol/config.yaml"]
+    user: "0:0"
+    ports: ['127.0.0.1:${OTLP_PORT:-4318}:4318']
+    volumes:
+      - './dev/local/otel-collector.yaml:/etc/otelcol/config.yaml:ro'
+      - './dev/out:/out'
+    depends_on: [jaeger]
+
+  # Spans, with the UI and its HTTP query API on http://localhost:16686. In memory.
+  jaeger:
+    image: jaegertracing/jaeger:2.12.0
+    ports: ['127.0.0.1:${JAEGER_PORT:-16686}:16686']
 
 volumes:
   minio-data:

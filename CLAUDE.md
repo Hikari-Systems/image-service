@@ -66,9 +66,13 @@ Files are read into memory with `tokio::fs::read()` before constructing `ByteStr
 ### ImageMagick resizing (`helpers/transcode.rs`)
 Size variants are processed **sequentially**, not via `join_all`. Parallel S3 uploads from concurrent ImageMagick outputs caused the third upload to hang indefinitely due to AWS SDK HTTP connection pool state.
 
-Temp files for ImageMagick output use `tempfile::Builder::keep()` so the file persists until manually deleted after upload. Upload temp files (`NamedTempFile` in the route handler) auto-delete on drop.
+Temp files the service writes by name (ImageMagick output, sanitised SVG, a downloaded source) are `TempPath`s: hold one until the upload is done, and dropping it deletes the file, on an error too. Don't `.keep()` them. Upload temp files (`NamedTempFile` in the route handler) auto-delete on drop.
+
+`extension_from_path()` keeps only known image extensions. The file name comes from the client and ImageMagick chooses its decoder by extension, so `.msl` or `.mvg` would run an upload as a script. Anything else becomes `.bin`, which ImageMagick reads by content. To accept another format, add its extension there.
 
 ### CloudFront signing (`services/cloudfront.rs`)
+A signed URL is a credential until it expires: never log one.
+
 Uses `rsa` crate with `rsa::pkcs1v15::SigningKey<sha1::Sha1>`. PKCS1v15 with SHA-1 is required by CloudFront — RSA-PSS or SHA-256 will not work. The private key is loaded from either `cloudfront.privateKey` (inline PEM) or `cloudfront.privateKeyFile` (path to PEM file).
 
 `cf_base64()` applies CloudFront's modified base64 alphabet (per AWS docs): `+` → `-`, `/` → `~`, `=` → `_`. Note: this is NOT standard URL-safe base64 (`/`→`_`, `=`→`~`) — the `/` and `=` mappings are the opposite of what you'd expect.
@@ -216,9 +220,9 @@ Upload to `POST /api/image/avatar` to use that size set.
 
 ## Instrumented calls (hs-utils otel)
 
-Traces and metrics come from hs-utils' `otel` module, v0.37.1 and later. This repo is on v0.37.2. All of it is
-inert until `otel.enabled` is set, so it can land before a Collector or Honeycomb key exists. The full reference
-is hs-utils' `CLAUDE.md` (v0.37.2).
+Traces and metrics come from hs-utils' `otel` module. All of it is inert until `otel.enabled` is set, so it runs
+without a Collector or Honeycomb key. The full reference is hs-utils' `CLAUDE.md`; this repo takes hs-utils 0.56.0 from
+crates.io.
 
 **Startup.**
 - `let _otel = hs_utils::otel::init(&log_level, &cfg.otel)?;` replaces `logging::init`, with the same level
@@ -269,3 +273,28 @@ disallowed-methods = [
 - process and container CPU, memory, I/O and pressure stall (the container's iowait).
 
 Set `otel__metricsEnabled: "false"` to keep traces only.
+
+## Opengrep rules
+
+`.github/workflows/opengrep.yml` scans pull requests and builds; any finding stops the image being tagged. It covers what
+`tests/architecture.rs` can't see: the shape of an expression and where a value flows.
+
+- The shared rules come from hs-utils' `opengrep/`, at the tag of the version in `Cargo.lock`, so bumping hs-utils can bring
+  new ones. `.opengrep/classes` lists the classes this service opts into: `api`, `postgres`, `closed-errors`,
+  `outbound-paths`.
+- `.opengrep/rules/image-service.yml`: signed URLs stay out of the logs, scratch files delete themselves, S3 uploads come from
+  memory, sizes are made one at a time, a partial transcode merges, ImageMagick's file suffix is a checked one.
+- `.opengrep/applied-migrations` lists the migrations that have run somewhere: add a new file instead of editing one.
+
+With a clone of hs-utils-rs at that tag: `<hs-utils-rs>/opengrep/run.sh test`, then `scan`. For a false positive, put
+`// nosemgrep: <rule-id>` on the line or the line above, with the reason.
+
+## Supply chain and coverage
+
+`.github/workflows/guardrails.yml` also gates the tag. It fetches every crate in `Cargo.lock` through Socket Firewall, and runs
+the tests with a line-coverage floor (`.coverage-floor`). Raise the floor when coverage rises; never lower it to pass.
+
+## Local traces
+
+The local compose has a collector and Jaeger (<http://localhost:16686>, query API
+`/api/traces?service=image-service`). Spans, metrics and logs also go to `dev/out/*.jsonl`. Check a change there.

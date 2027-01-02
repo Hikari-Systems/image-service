@@ -1,0 +1,33 @@
+# Local OTel collector for docker-compose: receives the app's hs-utils OTLP/HTTP export.
+# - Spans: to Jaeger (UI and query API on http://localhost:16686) and dev/out/otel-traces.jsonl.
+# - Metrics and logs: to dev/out/otel-metrics.jsonl and dev/out/otel-logs.jsonl (Jaeger has no
+#   metrics or logs store).
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  debug:
+    verbosity: basic
+  file/traces:
+    path: /out/otel-traces.jsonl
+  file/metrics:
+    path: /out/otel-metrics.jsonl
+  file/logs:
+    path: /out/otel-logs.jsonl
+  otlp/jaeger:
+    endpoint: jaeger:4317
+    tls:
+      insecure: true
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [debug, file/traces, otlp/jaeger]
+    metrics:
+      receivers: [otlp]
+      exporters: [file/metrics]
+    logs:
+      receivers: [otlp]
+      exporters: [debug, file/logs]
