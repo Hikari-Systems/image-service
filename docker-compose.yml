@@ -36,7 +36,7 @@ services:
       #- ./metadata:/metadata
       - ../../configs/image-service:/sandbox
     healthcheck:
-      test: ["CMD-SHELL", "curl -f http://localhost:3000/healthcheck || exit 1"]
+      test: ["CMD", "/app/image-service", "healthcheck"]
       interval: 5s
       timeout: 5s
       start_period: 15s
