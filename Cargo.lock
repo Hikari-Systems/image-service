@@ -1777,9 +1777,9 @@ dependencies = [
 
 [[package]]
 name = "hs-utils"
-version = "0.49.1"
+version = "0.56.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9532b7945ef5dfc804ccc9be04ed8034b98510527b26970411f8fae2741cc0fb"
+checksum = "0a74da32505f7db5df3342f1ff21f3d504f9f044837b67ad45b4ed19186dec40"
 dependencies = [
  "actix-http",
  "actix-service",
