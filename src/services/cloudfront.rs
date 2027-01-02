@@ -87,10 +87,8 @@ impl CloudfrontService {
             full_url, expires_at, encoded_sig, key_pair_id
         );
 
-        debug!(
-            "Signed CF URL for {}: expires={} url={}",
-            s3_path, expires_at, signed
-        );
+        // Not the URL itself: until it expires, whoever reads it can fetch the image.
+        debug!("Signed CF URL for {}: expires={}", s3_path, expires_at);
         Ok(signed)
     }
 }

@@ -1,12 +1,12 @@
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
-use tempfile::Builder as TempBuilder;
+use std::path::Path;
+use tempfile::{Builder as TempBuilder, TempPath};
 use tokio::fs;
 
 /// Sanitise an SVG file using `ammonia`, writing the clean output to a new temp file.
-/// Returns the path of the sanitised file; caller is responsible for deletion.
+/// Returns the sanitised file, which is deleted when the path is dropped.
 #[tracing::instrument(skip_all, name = "image.svg.sanitise")]
-pub async fn sanitise_svg(input: &Path) -> Result<PathBuf> {
+pub async fn sanitise_svg(input: &Path) -> Result<TempPath> {
     let raw = fs::read_to_string(input)
         .await
         .with_context(|| format!("Failed to read SVG file: {:?}", input))?;
@@ -21,9 +21,7 @@ pub async fn sanitise_svg(input: &Path) -> Result<PathBuf> {
         .suffix(".svg")
         .tempfile()
         .context("Failed to create temp file for sanitised SVG")?;
-    let (_, dest_path) = tmp
-        .keep()
-        .context("Failed to persist sanitised SVG temp file")?;
+    let dest_path = tmp.into_temp_path();
 
     fs::write(&dest_path, clean)
         .await

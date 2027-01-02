@@ -34,6 +34,10 @@ impl FileBackend {
 impl ImageBackend for FileBackend {
     #[tracing::instrument(skip_all, name = "db.image.get", fields(db.system.name = "filesystem"))]
     async fn get(&self, id: &str) -> Result<Option<ImageRecord>> {
+        // As in the db backend. It also keeps an id from naming a file elsewhere.
+        if id.parse::<Uuid>().is_err() {
+            return Ok(None);
+        }
         let path = self.path_for(id);
         match fs::read_to_string(&path).await {
             Ok(json) => {
@@ -64,11 +68,12 @@ impl ImageBackend for FileBackend {
 
     #[tracing::instrument(skip_all, name = "db.image.upsert", fields(db.system.name = "filesystem"))]
     async fn upsert(&self, image: ImageRecord) -> Result<ImageRecord> {
+        let id = image.id.unwrap_or_else(Uuid::new_v4);
         let record = ImageRecord {
-            id: Some(image.id.unwrap_or_else(Uuid::new_v4)),
+            id: Some(id),
             ..image
         };
-        let id_str = record.id.unwrap().to_string();
+        let id_str = id.to_string();
         let path = self.path_for(&id_str);
         let json = serde_json::to_string(&record)
             .with_context(|| format!("Failed to serialise image id={}", id_str))?;

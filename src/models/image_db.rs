@@ -135,7 +135,10 @@ impl ImageBackend for DbBackend {
 
     #[tracing::instrument(skip_all, name = "db.image.get", fields(db.system.name = "postgresql"))]
     async fn get(&self, id: &str) -> Result<Option<ImageRecord>> {
-        let uuid: Uuid = id.parse().context("Invalid UUID format")?;
+        // No image has such an id: "not found", not an error.
+        let Ok(uuid) = id.parse::<Uuid>() else {
+            return Ok(None);
+        };
 
         let row = sqlx::query_as::<_, ImageRow>(
             r#"

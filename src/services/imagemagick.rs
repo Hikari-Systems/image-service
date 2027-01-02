@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
-use std::path::{Path, PathBuf};
-use tempfile::Builder as TempBuilder;
+use std::path::Path;
+use tempfile::{Builder as TempBuilder, TempPath};
 use tokio::process::Command;
 use tracing::debug;
 
@@ -23,7 +23,7 @@ impl ImageMagickService {
 
     /// Resize `source` to `w`x`h` pixels, writing a temp file with `ext` extension.
     /// Pass `w <= 0` and `h <= 0` to skip resizing (copy/convert only).
-    /// Returns the path of the output temp file; caller is responsible for deletion.
+    /// Returns the output temp file, which is deleted when the path is dropped.
     #[tracing::instrument(skip_all, name = "image.magick.resize")]
     pub async fn resize_image(
         &self,
@@ -32,14 +32,13 @@ impl ImageMagickService {
         h: i32,
         extra_opts: &str,
         ext: &str,
-    ) -> Result<PathBuf> {
-        // Create a named temp file that persists (keep=true) so ImageMagick can write to it.
+    ) -> Result<TempPath> {
+        // A named file for ImageMagick to write to, deleted when the returned path is dropped.
         let tmp = TempBuilder::new()
             .suffix(ext)
             .tempfile()
             .context("Failed to create temp file for ImageMagick output")?;
-        // Keep the file alive on disk; we get back a PathBuf + the file handle drops.
-        let (_, dest_path) = tmp.keep().context("Failed to persist temp file")?;
+        let dest_path = tmp.into_temp_path();
 
         debug!(
             "resize_image: {}x{} opts={:?} src={:?} dest={:?}",

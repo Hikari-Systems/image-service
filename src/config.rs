@@ -79,7 +79,7 @@ fn default_magick_bin() -> String {
     "/usr/local/bin/magick".to_string()
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 pub struct S3Config {
     #[serde(rename = "bucketName", default)]
     pub bucket_name: String,
@@ -115,7 +115,7 @@ fn default_region() -> String {
     "us-east-1".to_string()
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 pub struct CloudfrontConfig {
     #[serde(default)]
     pub url: String,
@@ -295,7 +295,7 @@ impl ResizeConfig {
     }
 }
 
-#[derive(Debug, Deserialize, Clone, Default)]
+#[derive(Deserialize, Clone, Default)]
 #[allow(dead_code)]
 pub struct AppConfig {
     #[serde(default)]

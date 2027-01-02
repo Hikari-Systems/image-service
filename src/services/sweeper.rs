@@ -196,7 +196,9 @@ async fn pass_with(state: &AppState, batch: u32) -> anyhow::Result<usize> {
                      — parking it for {NOTHING_TO_DO_PARK_HOURS}h"
                 );
                 let park = Utc::now() + ChronoDuration::hours(NOTHING_TO_DO_PARK_HOURS);
-                let _ = state.backend.set_resize_lease(id, Some(park)).await;
+                if let Err(e) = state.backend.set_resize_lease(id, Some(park)).await {
+                    warn!("transcode sweep: {id} not parked: {e:#}");
+                }
             }
             missing => {
                 info!("transcode sweep: {id} completing {missing:?}");

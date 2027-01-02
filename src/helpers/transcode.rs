@@ -1,7 +1,6 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use tempfile::Builder as TempBuilder;
-use tokio::fs;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -42,10 +41,21 @@ pub async fn get_image_descriptor_with_download_url(
 }
 
 /// Return the file extension from a path/filename string (including the dot).
-/// Falls back to `.bin` if no extension is found.
+/// Falls back to `.bin` for none, or one that isn't a known image type.
+///
+/// Only a known image extension is kept. The name comes from the client, and
+/// ImageMagick chooses its decoder by the extension: `.msl` or `.mvg` would run the
+/// upload as a script that can read files and fetch URLs. Given `.bin` it goes by the
+/// content instead.
 pub fn extension_from_path(path: &str) -> String {
-    match path.rfind('.') {
-        Some(pos) if pos < path.len() - 1 => format!(".{}", &path[pos + 1..]),
+    const IMAGE_EXTENSIONS: [&str; 15] = [
+        "jpg", "jpeg", "jfif", "png", "webp", "gif", "avif", "heic", "heif", "tif", "tiff", "bmp",
+        "ico", "jxl", "svg",
+    ];
+    match path.rsplit_once('.') {
+        Some((_, ext)) if IMAGE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) => {
+            format!(".{ext}")
+        }
         _ => ".bin".to_string(),
     }
 }
@@ -350,7 +360,6 @@ async fn transcode_image(
             .s3
             .save(&sanitised, &orig_dest_s3_path, "image/svg+xml")
             .await?;
-        let _ = fs::remove_file(&sanitised).await;
         info!("Original SVG uploaded: {}", orig_dest_s3_path);
     } else if copy_source_as_original {
         // Already servable — upload the source bytes unchanged. This is the common
@@ -387,7 +396,6 @@ async fn transcode_image(
             .s3
             .save(&orig_resized, &orig_dest_s3_path, &orig_mime)
             .await?;
-        let _ = fs::remove_file(&orig_resized).await;
         info!("Original uploaded: {}", orig_dest_s3_path);
     }
 
@@ -498,8 +506,6 @@ async fn scale_one(
         .with_context(|| format!("S3 upload failed for size '{}'", size_key))?;
     info!("scale_one[{}]: S3 upload done", size_key);
 
-    let _ = fs::remove_file(&scaled_path).await;
-
     Ok(ScaledImage {
         size: size_key,
         s3_path: s3_key,
@@ -526,7 +532,8 @@ pub async fn full_transcode(
             .suffix(&ext)
             .tempfile()
             .context("Failed to create temp file for transcode download")?;
-        let (_, tmp_path) = tmp.keep()?;
+        // Deleted on drop, so an error below leaves nothing behind.
+        let tmp_path = tmp.into_temp_path();
 
         let downloaded = state
             .downloader
@@ -534,7 +541,7 @@ pub async fn full_transcode(
             .await
             .context("Failed to download image for transcoding")?;
 
-        let result = transcode_image(
+        return transcode_image(
             &downloaded.local_path,
             image_item,
             &downloaded.mime_type,
@@ -543,15 +550,12 @@ pub async fn full_transcode(
             state,
         )
         .await;
-        let _ = fs::remove_file(&tmp_path).await;
-        return result;
     }
 
     if let Some(ref src_url) = image_item.source_url.clone() {
         let ext = {
-            let parsed =
-                url::Url::parse(src_url).unwrap_or_else(|_| url::Url::parse("http://x/").unwrap());
-            extension_from_path(parsed.path())
+            let parsed = url::Url::parse(src_url);
+            extension_from_path(parsed.as_ref().map(url::Url::path).unwrap_or_default())
         };
         let cat = image_item
             .category
@@ -565,7 +569,8 @@ pub async fn full_transcode(
             .suffix(&ext)
             .tempfile()
             .context("Failed to create temp file for source download")?;
-        let (_, tmp_path) = tmp.keep()?;
+        // Deleted on drop, so an error below leaves nothing behind.
+        let tmp_path = tmp.into_temp_path();
 
         let downloaded = state
             .downloader
@@ -584,7 +589,7 @@ pub async fn full_transcode(
             ..image_item
         };
 
-        let result = transcode_image(
+        return transcode_image(
             &downloaded.local_path,
             with_dl,
             &downloaded.mime_type,
@@ -593,8 +598,6 @@ pub async fn full_transcode(
             state,
         )
         .await;
-        let _ = fs::remove_file(&tmp_path).await;
-        return result;
     }
 
     Err(anyhow::anyhow!(
@@ -606,6 +609,15 @@ pub async fn full_transcode(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_client_file_name_cannot_pick_an_imagemagick_script_decoder() {
+        assert_eq!(extension_from_path("photo.JPG"), ".JPG");
+        assert_eq!(extension_from_path("a.b/c.heic"), ".heic");
+        for name in ["x.msl", "x.MVG", "x.txt", "x.jpg/../y", "x.", "x", ""] {
+            assert_eq!(extension_from_path(name), ".bin", "{name:?}");
+        }
+    }
 
     const SIZES: [&str; 3] = ["small", "medium", "large"];
 

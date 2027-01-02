@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use hs_utils::http_client::SendTraced as _;
 use reqwest::Client;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 use tracing::debug;
@@ -20,6 +21,9 @@ impl DownloaderService {
         Self {
             client: Client::builder()
                 .user_agent("image-service/0.1")
+                .connect_timeout(Duration::from_secs(10))
+                // Silence, not total time: a large source may take longer.
+                .read_timeout(Duration::from_secs(60))
                 .build()
                 .expect("Failed to build HTTP client"),
         }
