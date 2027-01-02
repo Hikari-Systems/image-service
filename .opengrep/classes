@@ -1,0 +1,5 @@
+# hs-utils rule classes this service uses (hs-utils' opengrep/README.md).
+api
+postgres
+closed-errors
+outbound-paths

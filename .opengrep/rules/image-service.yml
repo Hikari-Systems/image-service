@@ -1,0 +1,62 @@
+# Rules for this service only. The shared rules come from hs-utils (see CLAUDE.md, "Opengrep rules").
+rules:
+  - id: signed-url-logged
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      Whoever reads a signed URL can fetch the image until it expires, and the default log level is debug. Log the S3
+      path, or loggable(url).
+    pattern-regex: '\b(?:trace|debug|info|warn|error)!\([^;]*?(?:,\s*(?:signed|signed_url|dl_url|src_url|url)\s*[,)]|\{(?:signed|signed_url|dl_url|src_url|url)(?::[^}]*)?\})'
+    paths:
+      include: ["**/src/**", "image-service.rs"]
+
+  - id: scratch-file-kept
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      A kept temp file stays on disk when a later step fails, and every failed transcode left one. Use
+      into_temp_path(), which deletes the file when it is dropped.
+    pattern-regex: '\.(?:keep|into_path|disable_cleanup)\((?:true)?\)'
+    paths:
+      include: ["*.rs"]
+
+  - id: s3-body-streamed-from-file
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      ByteStream::from_path hangs on some uploads: the SDK deadlocks computing the checksum of a file body. Read the
+      file into memory first, as S3Service::save does.
+    pattern-regex: '\bByteStream::(?:from_path|read_from)\('
+    paths:
+      include: ["*.rs"]
+
+  - id: sizes-made-in-parallel
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      Parallel uploads of the sizes hung on the third one, and ImageMagick competes with live uploads for the CPU. Make
+      the sizes one after the other.
+    pattern-regex: '\b(?:join_all|try_join_all|try_join!|join!|JoinSet|FuturesUnordered|buffer_unordered|buffered)\b(?=\s*(?:\(|::|!))|\btokio::(?:try_)?join!'
+    paths:
+      include: ["**/helpers/*.rs", "sweeper.rs", "image-service.rs"]
+
+  - id: partial-transcode-replaces-sizes
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      A transcode may make only some of the sizes, so storing just those erases the ones an earlier pass made. Merge
+      them by size key into to_overwrite.resized_files first.
+    # The merged list is called resized_files; anything else put there is not merged.
+    pattern-regex: '\bresized_files:\s*Some\((?!resized_files\))'
+    paths:
+      include: ["**/helpers/*.rs", "image-service.rs"]
+
+  - id: temp-suffix-from-client
+    languages: [regex]
+    severity: ERROR
+    message: >-
+      ImageMagick chooses its decoder by the file's extension, and .msl or .mvg is a script that can read files and fetch
+      URLs. Take the suffix from extension_from_path, which keeps only known image types.
+    pattern-regex: '\.suffix\((?!\s*(?:&ext|ext|"\.[a-z]+")\s*\))|\blet ext = (?!extension_from_path\(|size_cfg\.extension|\{)'
+    paths:
+      include: ["**/src/**", "image-service.rs"]
