@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use hs_utils::config::{
-    deser_i64_or_str, deser_opt_bool_or_str, deser_opt_i32_or_str,
-    deser_u32_or_str, load_layered_value,
+    deser_i64_or_str, deser_opt_bool_or_str, deser_opt_i32_or_str, deser_u32_or_str,
+    load_layered_value,
 };
 pub use hs_utils::db::DbConfig;
-use serde::Deserialize;
+use serde::{de::Error as _, Deserialize, Deserializer};
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub use hs_utils::config::{ServerConfig, LogConfig};
+pub use hs_utils::config::{LogConfig, ServerConfig};
 
 // ── Structs mirror the original TypeScript config.json exactly ──────────────
 
@@ -67,6 +67,40 @@ fn default_metadata_path() -> String {
 }
 fn default_storage() -> String {
     "db".to_string()
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct UploadConfig {
+    /// The largest image `POST /api/image/{category}` accepts, in bytes. It is written to the
+    /// node's disk and then read into memory for S3, so there has to be an end to it.
+    #[serde(
+        rename = "maxBytes",
+        default = "default_max_upload_bytes",
+        deserialize_with = "deser_byte_limit"
+    )]
+    pub max_bytes: u64,
+}
+
+impl Default for UploadConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_max_upload_bytes(),
+        }
+    }
+}
+
+/// 64 MiB.
+fn default_max_upload_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+/// A positive number of bytes, as a number or a string. Zero or less is an error rather
+/// than "no limit" or "refuse everything".
+fn deser_byte_limit<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    match u64::try_from(deser_i64_or_str(d)?) {
+        Ok(n) if n > 0 => Ok(n),
+        _ => Err(D::Error::custom("must be a positive number of bytes")),
+    }
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -309,6 +343,8 @@ pub struct AppConfig {
     #[serde(rename = "uploadDir", default)]
     pub upload_dir: String,
     #[serde(default)]
+    pub upload: UploadConfig,
+    #[serde(default)]
     pub s3: S3Config,
     #[serde(default)]
     pub cloudfront: CloudfrontConfig,
@@ -440,6 +476,17 @@ mod tests {
             MetadataStorage::Db
         );
         assert_eq!(ImageMetadataConfig::default().storage, "db");
+        assert_eq!(cfg.upload.max_bytes, 64 * 1024 * 1024);
+    }
+
+    /// Env overrides arrive as strings, and no value may mean "unlimited".
+    #[test]
+    fn the_upload_limit_takes_a_string_and_refuses_zero() {
+        let parse =
+            |v| serde_json::from_value::<UploadConfig>(serde_json::json!({ "maxBytes": v }));
+        assert_eq!(parse("1048576").unwrap().max_bytes, 1_048_576);
+        assert!(parse("0").is_err());
+        assert!(parse("-1").is_err());
     }
 
     /// The deployed shape: `server__apiKey=[SECRET]:/run/secrets/…` must reach the

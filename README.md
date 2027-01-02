@@ -11,7 +11,7 @@ A Rust/actix-web microservice for image upload, transcoding, and delivery via AW
 - S3 storage for all image assets (original, processed original, size variants)
 - CloudFront signed URL generation for time-limited delivery
 - PostgreSQL or filesystem metadata backends (runtime-switchable)
-- SVG sanitisation via `ammonia`
+- SVG sanitisation before anything is stored
 - Config layering: baked defaults → `/sandbox/config.json` → env vars
 
 ---
@@ -32,6 +32,13 @@ Returns `200 OK` with body `OK`. Used by Docker healthchecks and load balancers.
 
 ### `POST /api/image/:category`
 Upload a new image. Accepts a `multipart/form-data` body with a field named `image`.
+
+An image over `upload.maxBytes` gets a `413`, and nothing is stored.
+
+An SVG is sanitised before it is stored: scripts, event handlers, embedded HTML, animation and links to other files are
+left out. A file counts as SVG when its name or content type says so, or when it starts with `<`, and is stored as
+`.svg` with the type `image/svg+xml` whatever it was sent as. One that isn't a well-formed UTF-8 SVG gets a `422` with
+the reason.
 
 **Path params**
 | Param | Description |
@@ -202,6 +209,7 @@ All JSON key names are **camelCase** and match the original TypeScript service e
     "bin": "/usr/local/bin/magick"
   },
   "uploadDir": "/tmp",
+  "upload": { "maxBytes": "67108864" },
   "s3": {
     "bucketName": "",
     "accessKeyId": "",
@@ -273,6 +281,7 @@ All JSON key names are **camelCase** and match the original TypeScript service e
 | `server.apiKey` | Shared secret required in `X-Api-Key` on `/api` (except the `/r/` redirect). Empty = open, with a startup warning |
 | `imageMetadata.storage` | `"db"` (default) uses PostgreSQL; `"file"` stores JSON on disk at `parentPath`, dev only: refused at startup unless `imageMetadata.allowLocalDisk` is `true` |
 | `imageMetadata.allowLocalDisk` | Dev-only opt-in for `storage: "file"`. Never set it in a deployed config |
+| `upload.maxBytes` | The largest image an upload may hold, in bytes received (default `67108864`, 64 MiB). Must be above zero. |
 | `resize.processing` | `"deferred"` skips transcoding on upload unless `forceImmediateResize` asks for it; any other value transcodes immediately. Either way an explicit variant list on the request wins. |
 | `resize.sizeKeys` | Comma-separated list of size keys used for the `default` category |
 | `resize.scalingSets` | Map of `{ "categoryName": "key1,key2" }` for non-default categories |

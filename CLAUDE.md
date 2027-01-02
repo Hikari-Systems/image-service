@@ -30,7 +30,7 @@ src/
     cloudfront.rs          — CloudfrontService: RSA-SHA1 PKCS1v15 signed URL generation
     imagemagick.rs         — ImageMagickService: spawns `magick` as a subprocess
     downloader.rs          — DownloaderService: reqwest-based image fetcher
-    svg_sanitiser.rs       — sanitise_svg: ammonia-based SVG cleaning
+    svg_sanitiser.rs       — is_markup, sanitise_svg: rebuilds an SVG from an allowlist (quick-xml)
   helpers/
     transcode.rs           — process_image, transcode_image, scale_one, full_transcode
 static/
@@ -69,6 +69,19 @@ Size variants are processed **sequentially**, not via `join_all`. Parallel S3 up
 Temp files the service writes by name (ImageMagick output, sanitised SVG, a downloaded source) are `TempPath`s: hold one until the upload is done, and dropping it deletes the file, on an error too. Don't `.keep()` them. Upload temp files (`NamedTempFile` in the route handler) auto-delete on drop.
 
 `extension_from_path()` keeps only known image extensions. The file name comes from the client and ImageMagick chooses its decoder by extension, so `.msl` or `.mvg` would run an upload as a script. Anything else becomes `.bin`, which ImageMagick reads by content. To accept another format, add its extension there.
+
+### Uploads are limited and checked before they are stored
+`upload.maxBytes` (64 MiB) is counted in `upload_image` as the bytes arrive; over it is a 413. It applies to the `image` field
+only: other fields are read and dropped.
+
+`checked_source()` in `helpers/transcode.rs` is the only way to make a `Source`, which is what gets stored and transcoded.
+Anything declared as SVG, or whose content starts with `<`, is sanitised and stored as `.svg` / `image/svg+xml`, or refused
+with `SvgRefused` (a 422). It goes by content because the client chooses the name and the type, and a browser opens
+`text/xml` as a document too. Keep new write paths on `checked_source`.
+
+The sanitiser (`services/svg_sanitiser.rs`) writes out only what it knows. It must keep what drawing programs export (`<style>`,
+gradients, every presentation attribute): the size variants are made from its output. To allow another element, add it to
+`ELEMENTS` with a test that shows it can't run or load anything.
 
 ### CloudFront signing (`services/cloudfront.rs`)
 A signed URL is a credential until it expires: never log one.

@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use crate::helpers::transcode::{
     extension_from_path, full_transcode, get_image_descriptor_with_download_url, process_image,
-    ResizeSelection, ORIGINAL_KEY,
+    ResizeSelection, SvgRefused, ORIGINAL_KEY,
 };
 use crate::models::image::{ImageRecord, ScaledImage};
 use crate::state::AppState;
@@ -312,7 +312,7 @@ async fn transcode_handler(
                 Ok(result) => HttpResponse::Ok().json(result),
                 Err(e) => {
                     error!("Error transcoding image id={}: {}", id, e);
-                    HttpResponse::InternalServerError().finish()
+                    failure_response(&e)
                 }
             }
         }
@@ -387,6 +387,8 @@ async fn upload_image(
             }
         };
 
+        let max_bytes = state.config.upload.max_bytes;
+        let mut received: u64 = 0;
         let mut written = tmp;
         while let Some(chunk) = field.next().await {
             let data = match chunk {
@@ -396,6 +398,14 @@ async fn upload_image(
                     return HttpResponse::BadRequest().body("Error reading upload");
                 }
             };
+            received += data.len() as u64;
+            if received > max_bytes {
+                // Returning drops the temp file, and nothing has gone to S3 yet.
+                error!("Upload rejected for category={category}: over {max_bytes} bytes");
+                return HttpResponse::PayloadTooLarge().body(format!(
+                    "The image is larger than the {max_bytes} byte limit"
+                ));
+            }
             if let Err(e) = written.write_all(&data) {
                 error!("Error writing temp file: {}", e);
                 return HttpResponse::InternalServerError().finish();
@@ -435,8 +445,16 @@ async fn upload_image(
             HttpResponse::Created().json(record)
         }
         Err(e) => {
-            error!("Error processing uploaded image: {}", e);
-            HttpResponse::InternalServerError().finish()
+            error!("Error processing uploaded image: {:#}", e);
+            failure_response(&e)
         }
+    }
+}
+
+/// A refused SVG is a 422 that says why; anything else is ours, and a bare 500.
+fn failure_response(e: &anyhow::Error) -> HttpResponse {
+    match e.downcast_ref::<SvgRefused>() {
+        Some(refused) => HttpResponse::UnprocessableEntity().body(refused.reason()),
+        None => HttpResponse::InternalServerError().finish(),
     }
 }

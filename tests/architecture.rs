@@ -265,9 +265,9 @@ mod twelve_factor {
         ] {
             let rule = project_files().in_path(p).should().adhere_to(
                 |f: &FileInfo| {
-                    // `"http://x/"` is the dummy base transcode.rs parses a bad
-                    // source URL against to recover its extension; not a location.
-                    let s = production_source(f).replace("\"http://x/\"", "");
+                    // XML namespace names, which the SVG sanitiser matches on, look like
+                    // URLs but nothing is fetched from them.
+                    let s = production_source(f).replace("\"http://www.w3.org/", "");
                     [
                         "\"http://",
                         "\"https://",

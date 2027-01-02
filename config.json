@@ -20,6 +20,9 @@
     "bin": "/usr/local/bin/magick"
   },
   "uploadDir": "/tmp",
+  "upload": {
+    "maxBytes": "67108864"
+  },
   "s3": {
     "bucketName": "",
     "accessKeyId": "",

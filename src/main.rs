@@ -254,7 +254,10 @@ mod tests {
     /// Real routes over a throwaway dev-disk backend (empty, so lookups 404) and
     /// unsigned CloudFront. Nothing here reaches S3 or Postgres.
     fn state(dir: &std::path::Path) -> web::Data<AppState> {
-        let cfg = AppConfig::default();
+        state_with(AppConfig::default(), dir)
+    }
+
+    fn state_with(cfg: AppConfig, dir: &std::path::Path) -> web::Data<AppState> {
         web::Data::new(AppState {
             s3: S3Service::new(&cfg.s3),
             cf: CloudfrontService::new(&cfg.cloudfront).unwrap(),
@@ -496,5 +499,183 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
         let msg = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
         assert!(msg.contains("maximum 500"), "{msg}");
+    }
+
+    // ---- POST /api/image/{category} ----
+
+    /// What the stand-in bucket was sent: key, content type and body.
+    type Puts = std::sync::Mutex<Vec<[String; 3]>>;
+
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    async fn put_object(
+        req: actix_web::HttpRequest,
+        body: web::Bytes,
+        puts: web::Data<Puts>,
+    ) -> HttpResponse {
+        let mime = req
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let body = String::from_utf8_lossy(&body).into_owned();
+        puts.lock()
+            .unwrap()
+            .push([req.path().to_string(), mime, body]);
+        HttpResponse::Ok().finish()
+    }
+
+    /// Post one file over a real socket to a service whose limit is 1,000,000 bytes. Returns the
+    /// status, the response body and what reached the bucket.
+    async fn upload(name: &str, mime: &str, file: &[u8]) -> (u16, String, Vec<[String; 3]>) {
+        let puts = web::Data::new(Puts::default());
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = AppConfig::default();
+        cfg.upload.max_bytes = 1_000_000;
+        cfg.resize.processing = "deferred".into();
+
+        let bucket = {
+            let puts = puts.clone();
+            // nosemgrep: direct-http-server -- a stand-in bucket on a free port, for a test
+            actix_web::HttpServer::new(move || {
+                App::new()
+                    .app_data(puts.clone())
+                    .app_data(web::PayloadConfig::new(2_000_000))
+                    .default_service(web::to(put_object))
+            })
+        }
+        .workers(1)
+        .bind("127.0.0.1:0")
+        .unwrap();
+        cfg.s3.endpoint_url = format!("http://{}", bucket.addrs()[0]);
+        cfg.s3.bucket_name = "b".into();
+        cfg.s3.region = "us-east-1".into();
+
+        let st = state_with(cfg, dir.path());
+        // nosemgrep: direct-http-server -- on a free port, for a test
+        let service = actix_web::HttpServer::new(move || {
+            App::new()
+                .app_data(st.clone())
+                .configure(|c| configure_app(c, String::new()))
+        })
+        .workers(1)
+        .bind("127.0.0.1:0")
+        .unwrap();
+        let address = service.addrs()[0];
+
+        let (bucket, service) = (bucket.run(), service.run());
+        let handles = [bucket.handle(), service.handle()];
+        actix_web::rt::spawn(bucket);
+        actix_web::rt::spawn(service);
+
+        let mut body = format!(
+            "--X\r\nContent-Disposition: form-data; name=\"image\"; filename=\"{name}\"\r\n\
+             Content-Type: {mime}\r\n\r\n"
+        )
+        .into_bytes();
+        body.extend_from_slice(file);
+        body.extend_from_slice(b"\r\n--X--\r\n");
+        let head = format!(
+            "POST /api/image/photo HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\
+             Content-Type: multipart/form-data; boundary=X\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let (mut from, mut to) = tokio::net::TcpStream::connect(address)
+            .await
+            .unwrap()
+            .into_split();
+        let mut answer = Vec::new();
+        // A refused upload may be cut off while it's being sent, so a write error is no failure.
+        let (_, read) = tokio::join!(
+            async {
+                to.write_all(head.as_bytes()).await?;
+                to.write_all(&body).await
+            },
+            from.read_to_end(&mut answer)
+        );
+        let answer = String::from_utf8(answer).unwrap();
+        let (head, text) = answer
+            .split_once("\r\n\r\n")
+            .unwrap_or_else(|| panic!("no answer: {read:?} {answer:?}"));
+        let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+        for handle in handles {
+            handle.stop(false).await;
+        }
+        let stored = std::mem::take(&mut *puts.lock().unwrap());
+        (status, text.to_string(), stored)
+    }
+
+    /// Scratch files with an extension no other test uses.
+    fn scratch_files(extension: &str) -> usize {
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == extension))
+            .count()
+    }
+
+    #[actix_web::test]
+    async fn an_upload_over_the_limit_is_a_413_and_leaves_nothing() {
+        let before = scratch_files("jxl");
+        let (status, _, stored) = upload("a.jxl", "image/jxl", &vec![1; 1_000_000]).await;
+        assert_eq!((status, stored.len()), (201, 1), "at the limit");
+
+        let (status, body, stored) = upload("a.jxl", "image/jxl", &vec![1; 1_000_001]).await;
+        assert_eq!(status, 413);
+        assert_eq!(body, "The image is larger than the 1000000 byte limit");
+        assert!(stored.is_empty());
+        assert_eq!(scratch_files("jxl"), before);
+
+        // Far over it: the client still gets its answer, not a broken connection.
+        let (status, _, stored) = upload("a.jxl", "image/jxl", &vec![1; 20_000_000]).await;
+        assert_eq!((status, stored.len()), (413, 0));
+    }
+
+    /// However it is labelled: the browser goes by the declared type.
+    #[actix_web::test]
+    async fn an_svg_is_stored_sanitised_however_it_is_labelled() {
+        let dirty =
+            b"<?xml version='1.0'?><svg onload='alert(1)'><script>alert(1)</script><g/></svg>";
+        for (name, mime) in [
+            ("a.svg", "image/svg+xml"),
+            ("a.svg", "application/octet-stream"),
+            ("a.jpg", "image/svg+xml; charset=utf-8"),
+            ("a.png", "text/xml"),
+            ("a", "text/html"),
+        ] {
+            let (status, _, stored) = upload(name, mime, dirty).await;
+            assert_eq!(status, 201, "{name} {mime}");
+            let [[key, stored_mime, body]] = &stored[..] else {
+                panic!("{stored:?}");
+            };
+            assert!(key.ends_with(".svg"), "{key}");
+            assert_eq!(stored_mime, "image/svg+xml");
+            assert!(!body.contains("alert"), "{body}");
+            assert!(body.contains("<g/></svg>"), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn markup_that_cannot_be_sanitised_is_refused() {
+        for (name, file) in [
+            ("a.svg", &b"<svg><g></svg>"[..]),
+            ("a.svg", b"\x89PNG not an svg"),
+            ("a.png", b"<html><script>alert(1)</script></html>"),
+        ] {
+            let (status, body, stored) = upload(name, "image/png", file).await;
+            assert_eq!((status, stored.len()), (422, 0), "{name}");
+            assert!(body.contains("SVG"), "{body}");
+        }
+    }
+
+    #[actix_web::test]
+    async fn other_images_are_stored_byte_for_byte() {
+        let (status, _, stored) = upload("a.JPG", "image/jpeg", b"\xFF\xD8\xFF not <svg>").await;
+        assert_eq!(status, 201);
+        assert!(stored[0][0].ends_with(".JPG"));
+        assert_eq!(stored[0][1], "image/jpeg");
+        assert!(stored[0][2].ends_with(" not <svg>"));
     }
 }

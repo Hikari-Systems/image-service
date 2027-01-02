@@ -1,11 +1,12 @@
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
-use tempfile::Builder as TempBuilder;
+use tempfile::{Builder as TempBuilder, TempPath};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::models::image::{ImageDescriptor, ImageRecord, ScaledImage};
-use crate::services::svg_sanitiser::sanitise_svg;
+pub use crate::services::svg_sanitiser::SvgRefused;
+use crate::services::svg_sanitiser::{is_markup, sanitise_svg};
 use crate::state::AppState;
 
 /// Augment an `ImageRecord` with a pre-signed CloudFront URL for the original file.
@@ -176,8 +177,39 @@ fn split_keys(raw: &str) -> Vec<String> {
         .collect()
 }
 
+/// A local source file that may be stored and served: an SVG in it has been sanitised.
+struct Source {
+    path: PathBuf,
+    extension: String,
+    mime_type: String,
+    /// Holds the sanitised copy, when `path` is one; dropping it deletes the file.
+    _sanitised: Option<TempPath>,
+}
+
+/// The only way to a [`Source`], so nothing is stored without coming through here. Anything that
+/// could be served as markup becomes a sanitised SVG, whatever its name or declared type said,
+/// or is refused with [`SvgRefused`]; the rest is passed on as it is.
+async fn checked_source(path: &Path, extension: &str, mime_type: &str) -> Result<Source> {
+    if !is_markup(path, extension, mime_type).await? {
+        return Ok(Source {
+            path: path.to_path_buf(),
+            extension: extension.to_string(),
+            mime_type: mime_type.to_string(),
+            _sanitised: None,
+        });
+    }
+    let sanitised = sanitise_svg(path).await.context("SVG refused")?;
+    Ok(Source {
+        path: sanitised.to_path_buf(),
+        extension: ".svg".to_string(),
+        mime_type: "image/svg+xml".to_string(),
+        _sanitised: Some(sanitised),
+    })
+}
+
 /// Upload the local file to S3, upsert image metadata, then produce whichever
-/// variants `selection` asks for.
+/// variants `selection` asks for. An SVG is sanitised first; what is stored, and what the
+/// variants are made from, is the sanitised copy.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(skip_all, name = "image.process")]
 pub async fn process_image(
@@ -192,16 +224,13 @@ pub async fn process_image(
 ) -> Result<ImageRecord> {
     let base = to_overwrite.unwrap_or_default();
     let id = base.id.unwrap_or_else(Uuid::new_v4);
+    let source = checked_source(local_source_path, source_extension, source_mime_type).await?;
 
-    let s3_path = format!("{}-{}{}", category, id, source_extension);
-    info!(
-        "S3 upload start: {} → {}",
-        local_source_path.display(),
-        s3_path
-    );
+    let s3_path = format!("{}-{}{}", category, id, source.extension);
+    info!("S3 upload start: {} → {}", source.path.display(), s3_path);
     state
         .s3
-        .save(local_source_path, &s3_path, source_mime_type)
+        .save(&source.path, &s3_path, &source.mime_type)
         .await
         .context("Failed to upload original to S3")?;
     info!("S3 upload done: {}", s3_path);
@@ -229,15 +258,7 @@ pub async fn process_image(
     }
 
     info!("Transcode start: id={:?}", uploaded.id);
-    let result = transcode_image(
-        local_source_path,
-        uploaded,
-        source_mime_type,
-        source_extension,
-        selection,
-        state,
-    )
-    .await;
+    let result = transcode_image(&source, uploaded, selection, state).await;
     info!("Transcode done: id={}", id);
     result
 }
@@ -287,13 +308,14 @@ fn servable_mime_for_extension(ext: &str) -> Option<&'static str> {
 /// whatever an earlier pass stored for them survives into the updated record.
 #[tracing::instrument(skip_all, name = "image.transcode")]
 async fn transcode_image(
-    local_source_path: &Path,
+    source: &Source,
     to_overwrite: ImageRecord,
-    local_file_content_type: &str,
-    source_extension: &str,
     selection: &ResizeSelection,
     state: &AppState,
 ) -> Result<ImageRecord> {
+    let local_source_path = source.path.as_path();
+    let local_file_content_type = source.mime_type.as_str();
+    let source_extension = source.extension.as_str();
     debug!(
         "transcode_image: src={:?} id={:?}",
         local_source_path, to_overwrite.id
@@ -351,14 +373,10 @@ async fn transcode_image(
     if !do_original {
         info!("Skipping original for id={} (deferred by request)", id);
     } else if local_file_content_type == "image/svg+xml" {
-        info!("SVG sanitise start");
-        let sanitised = sanitise_svg(local_source_path)
-            .await
-            .context("SVG sanitisation failed")?;
-        info!("SVG sanitise done, uploading original");
+        // Already sanitised: see `checked_source`.
         state
             .s3
-            .save(&sanitised, &orig_dest_s3_path, "image/svg+xml")
+            .save(local_source_path, &orig_dest_s3_path, "image/svg+xml")
             .await?;
         info!("Original SVG uploaded: {}", orig_dest_s3_path);
     } else if copy_source_as_original {
@@ -541,15 +559,9 @@ pub async fn full_transcode(
             .await
             .context("Failed to download image for transcoding")?;
 
-        return transcode_image(
-            &downloaded.local_path,
-            image_item,
-            &downloaded.mime_type,
-            &ext,
-            selection,
-            state,
-        )
-        .await;
+        // Checked again: it may have been stored before uploads were.
+        let source = checked_source(&downloaded.local_path, &ext, &downloaded.mime_type).await?;
+        return transcode_image(&source, image_item, selection, state).await;
     }
 
     if let Some(ref src_url) = image_item.source_url.clone() {
@@ -578,10 +590,11 @@ pub async fn full_transcode(
             .await
             .context("Failed to download image from source URL")?;
 
-        let s3_dl_path = format!("{}-{}{}", cat, id, ext);
+        let source = checked_source(&downloaded.local_path, &ext, &downloaded.mime_type).await?;
+        let s3_dl_path = format!("{}-{}{}", cat, id, source.extension);
         state
             .s3
-            .save(&downloaded.local_path, &s3_dl_path, &downloaded.mime_type)
+            .save(&source.path, &s3_dl_path, &source.mime_type)
             .await?;
 
         let with_dl = ImageRecord {
@@ -589,15 +602,7 @@ pub async fn full_transcode(
             ..image_item
         };
 
-        return transcode_image(
-            &downloaded.local_path,
-            with_dl,
-            &downloaded.mime_type,
-            &ext,
-            selection,
-            state,
-        )
-        .await;
+        return transcode_image(&source, with_dl, selection, state).await;
     }
 
     Err(anyhow::anyhow!(
